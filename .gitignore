@@ -1,0 +1,31 @@
+# Compiled engine binaries & proprietary CAD Interop DLLs (auto-copied locally by build_all.ps1)
+engines/bin/
+*.dll
+*.exe
+*.pdb
+
+# Generated local MCP config with machine-specific absolute paths
+mcp_config.generated.json
+
+# CAD models, drawings, and inspection screenshots
+*.SLDPRT
+*.SLDASM
+*.SLDDRW
+*.dwg
+*.dxf
+*.bak
+*.STEP
+*.STP
+*.STL
+*.IGES
+*.png
+*.bmp
+*.pdf
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+.vs/
+.vscode/
+*.tmp
+~$*

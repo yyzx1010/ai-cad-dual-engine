@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "sw-3d-engine": {
+      "command": "<REPO_DIR>\\engines\\bin\\SwEngine.exe",
+      "args": ["--mcp"]
+    },
+    "autocad-2d-engine": {
+      "command": "<REPO_DIR>\\engines\\bin\\AcadEngine.exe",
+      "args": ["--mcp"]
+    }
+  }
+}

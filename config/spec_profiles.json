@@ -1,0 +1,84 @@
+{
+  "activeDefaultProfile": "strict_gb",
+  "defaultOutputDirectories": {
+    "solidworks3d": "%USERPROFILE%\\Desktop\\SW",
+    "autocad2d": "%USERPROFILE%\\Desktop\\CAD"
+  },
+  "liveVisualization": {
+    "attachActiveWindowFirst": true,
+    "forceVisibleAndUserControl": true,
+    "liveStepRefresh": true,
+    "keepWindowAndDocumentOpenOnFinish": true
+  },
+  "profiles": {
+    "strict_gb": {
+      "label": "严苛国标 / 机械设计课程设计模式 (GB Standard)",
+      "description": "严格遵循国家机械制图与课程设计作业验收规范，适合正式零件图、装配图与三维作业交付。",
+      "solidworks3d": {
+        "enforceFullyDefinedSketches": true,
+        "semanticChineseFeatureNames": true,
+        "assignMaterial": true,
+        "defaultMaterial": "45钢",
+        "checkAssemblyInterference": true,
+        "requireQuadViewVisualVerification": true
+      },
+      "autocad2d": {
+        "useGb8LayersAndLineweights": true,
+        "includeDrawingFrameAndTitleBlock": true,
+        "defaultSheetSize": "A3",
+        "defaultUnitOrSchool": "机械设计课程设计",
+        "includeDimensionalTolerances": true,
+        "includeGeometricTolerances": true,
+        "includeSurfaceRoughness": true,
+        "includeGeneralRoughnessTopRight": true,
+        "includeTechnicalRequirements": true,
+        "includeAssemblyBomAndBalloons": true,
+        "requireHighResPngAntiOverlapAudit": true
+      }
+    },
+    "standard": {
+      "label": "常规工程加工模式 (Standard Engineering)",
+      "description": "保留标准图层区分与核心制造尺寸公差，省略图框标题栏、表面粗糙度与繁琐约束，适合快速加工出图与常规三维设计。",
+      "solidworks3d": {
+        "enforceFullyDefinedSketches": false,
+        "semanticChineseFeatureNames": true,
+        "assignMaterial": false,
+        "checkAssemblyInterference": true,
+        "requireQuadViewVisualVerification": true
+      },
+      "autocad2d": {
+        "useGb8LayersAndLineweights": true,
+        "includeDrawingFrameAndTitleBlock": false,
+        "includeDimensionalTolerances": true,
+        "includeGeometricTolerances": false,
+        "includeSurfaceRoughness": false,
+        "includeGeneralRoughnessTopRight": false,
+        "includeTechnicalRequirements": false,
+        "includeAssemblyBomAndBalloons": false,
+        "requireHighResPngAntiOverlapAudit": true
+      }
+    },
+    "fast_draft": {
+      "label": "极速草模 / 照片逆向概念模式 (Fast Draft)",
+      "description": "优先快速验证外形结构与几何比例，不强制草图完全定义、不附加图框及公差粗糙度符号。",
+      "solidworks3d": {
+        "enforceFullyDefinedSketches": false,
+        "semanticChineseFeatureNames": false,
+        "assignMaterial": false,
+        "checkAssemblyInterference": false,
+        "requireQuadViewVisualVerification": true
+      },
+      "autocad2d": {
+        "useGb8LayersAndLineweights": false,
+        "includeDrawingFrameAndTitleBlock": false,
+        "includeDimensionalTolerances": false,
+        "includeGeometricTolerances": false,
+        "includeSurfaceRoughness": false,
+        "includeGeneralRoughnessTopRight": false,
+        "includeTechnicalRequirements": false,
+        "includeAssemblyBomAndBalloons": false,
+        "requireHighResPngAntiOverlapAudit": true
+      }
+    }
+  }
+}
