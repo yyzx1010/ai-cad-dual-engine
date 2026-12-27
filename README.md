@@ -1,15 +1,15 @@
 # ai-cad-dual-engine
 
-自己折腾的一套小工具，用来让 AI 直接连上本机的 **SolidWorks** 和 **AutoCAD** 实时画图（支持 MCP 和命令行两种调用方式）。
+用来让 AI 直接连上本机的 **SolidWorks** 和 **AutoCAD** 实时画图（支持 MCP 和命令行两种调用方式）。
 
-起初就是嫌让 AI 写纯 Python 脚本或者盲画太费劲——看不到过程、画歪了也不知道、国标图纸文字经常叠在一起。所以干脆用 C# 分别包了两个独立的本地引擎，直接挂在 Windows 前台窗口上跑：一边画一边能亲眼看着软件动，画完自动截四视图或高清图纸给 AI 自己看一眼，有报错、黄叹号或者文字压线就让它自己改。
+
 
 ---
 
-## 大概能做什么
+## 能力
 
 **SolidWorks 三维 (`engines/solidworks/`)**
-* 直接附着到已经打开的 SolidWorks 窗口（没开就前台拉起来，画完不会给你偷偷关掉）。
+* 直接附着到已经打开的 SolidWorks 窗口（没开就前台拉起来，画完不会给关掉）。
 * 通过写 C# 脚本动态编译执行，支持拉伸、旋转、扫掠/螺旋弹簧、放样、抽壳、加强筋、圆角倒角、国标异型孔（沉头孔/螺纹孔）、简单装配体配合与干涉检查。
 * 尽量按面的法向、半径去选几何体，少靠盲猜坐标；支持给零件赋常用国标材料（如 45 钢、HT200、6061 等），也支持直接改已有 `.SLDPRT` 的驱动尺寸而不重画。
 * 质检时会把特征树（含子草图）的红叉报错、黄色警告、草图欠定义数量扫一遍，再拼一张四视图 PNG 放到 `桌面\SW`。
@@ -30,7 +30,7 @@
 
 ---
 
-## 怎么在自己电脑上跑起来
+## 方法
 
 ### 1. 拉取代码并编译
 ```powershell
@@ -45,7 +45,7 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1
 powershell -ExecutionPolicy Bypass -File .\setup.ps1 -SwRedist "E:\SW\SOLIDWORKS\api\redist" -AcadDir "E:\CAD\AutoCAD 2024"
 ```
 
-### 2. 先跑个自带小例子试试（可选）
+### 2. 测试
 确认环境通不通，不接 AI 也能直接敲命令行测试，生成的文件和截图默认落在 `桌面\SW` 和 `桌面\CAD`（想改路径可以设环境变量 `SW_AI_OUTPUT_DIR` / `ACAD_AI_OUTPUT_DIR`）：
 ```powershell
 .\engines\bin\SwEngine.exe exec .\examples\sw_flange_bracket.cs --inspect
@@ -85,7 +85,7 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1 -SwRedist "E:\SW\SOLIDWORKS
 
 ---
 
-## 踩过的几个坑（顺手记一下）
+## 坑
 
 1. **尽量走 MCP，别在沙箱终端里硬跑 exe**：有些 AI IDE 的内置终端跑在隔离的虚拟桌面上，在里面启动 SolidWorks / AutoCAD 你前台根本看不见窗口；而 MCP 是由主程序直接拉起的，能正常显示在桌面上。
 2. **SolidWorks 拉伸凸台和切除默认方向是反的**：同一个面上 `FeatureExtrusion3` 默认往外拉，`FeatureCut4` 默认往里切，写脚本容易顺手写反切到空气里（`SwCore.ExtrudeCut` 里加了自动反切兜底，但最好心里有数）。
@@ -93,7 +93,7 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1 -SwRedist "E:\SW\SOLIDWORKS
 
 ---
 
-## 最后说一句
+## 开发留言
 
 **这个项目目前依旧在持续更新中，当前方案其实还有很大的缺陷**——比如复杂曲面/多零件深层装配还很容易翻车，AutoCAD 图纸元素一多的时候自动避让也还是会出现挤在一起或不好看的情况，遇到奇怪的 COM 弹窗、不同软件版本兼容问题也还没彻底填完坑。
 
