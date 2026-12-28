@@ -129,6 +129,18 @@ namespace CadAi.SolidWorksEngine
         public List<SwSketchAudit> Sketches = new List<SwSketchAudit>();
         public List<SwComponentRecord> Components = new List<SwComponentRecord>();
     }
+
+    public class SwDrawingProjectionResult
+    {
+        public string ModelPath;
+        public string SlddrwPath;
+        public string DwgPath;
+        public string ProjectionStandard;
+        public string SheetSize;
+        public int ViewCount;
+        public List<string> ViewNames = new List<string>();
+        public string ScaleRatio;
+    }
     #endregion
 
     /// <summary>
@@ -1733,6 +1745,510 @@ namespace CadAi.SolidWorksEngine
                 try { mgr.Done(); } catch { }
                 return 0;
             }
+        }
+        #endregion
+
+        #region v4.0 Persistent B-Rep Naming, Multi-Criteria Face Query, Coordinate-System Mates & Sheet Metal
+        /// <summary>
+        /// Writes a persistent name tag directly onto a Part B-Rep face or edge (stored inside .SLDPRT!).
+        /// Eliminates fragile normal/coordinate guessing in complex multi-part assemblies.
+        /// </summary>
+        public static bool TagEntity(IModelDoc2 partDoc, object faceOrEdge, string tagName)
+        {
+            if (partDoc == null || faceOrEdge == null || string.IsNullOrEmpty(tagName)) return false;
+            if (partDoc.GetType() != (int)swDocumentTypes_e.swDocPART) return false;
+            return ((IPartDoc)partDoc).SetEntityName(faceOrEdge, tagName);
+        }
+
+        /// <summary>
+        /// Retrieves a previously tagged face/edge inside a Part document by its persistent entity name.
+        /// </summary>
+        public static object FindTaggedEntity(IModelDoc2 partDoc, string tagName, swSelectType_e selType = swSelectType_e.swSelFACES)
+        {
+            if (partDoc == null || string.IsNullOrEmpty(tagName)) return null;
+            if (partDoc.GetType() != (int)swDocumentTypes_e.swDocPART) return null;
+            return ((IPartDoc)partDoc).GetEntityByName(tagName, (int)selType);
+        }
+
+        /// <summary>
+        /// Deterministically selects a component's persistently tagged face/edge in an Assembly (.SLDASM) via GetCorrespondingEntity.
+        /// 100% immune to face-ID shifts or multiple parallel surfaces in large assemblies!
+        /// </summary>
+        public static bool SelectComponentTaggedEntity(
+            IModelDoc2 asmDoc, IComponent2 comp, string tagName,
+            swSelectType_e selType = swSelectType_e.swSelFACES, bool append = false, int mark = 1)
+        {
+            if (asmDoc == null || comp == null || string.IsNullOrEmpty(tagName)) return false;
+            IModelDoc2 compDoc = (IModelDoc2)comp.GetModelDoc2();
+            if (compDoc == null || compDoc.GetType() != (int)swDocumentTypes_e.swDocPART) return false;
+            object rawEnt = ((IPartDoc)compDoc).GetEntityByName(tagName, (int)selType);
+            if (rawEnt == null) return false;
+            object asmEnt = comp.GetCorrespondingEntity(rawEnt);
+            if (asmEnt == null) return false;
+            return SelectEntity(asmDoc, asmEnt, append, mark);
+        }
+
+        /// <summary>
+        /// Multi-criteria planar face disambiguator: filters by outward normal, optional owning feature name substring,
+        /// and picks the planar face whose 3D bounding-box centroid is nearest to (targetXMm, targetYMm, targetZMm).
+        /// Ideal for untagged/imported parts with multiple parallel steps or pockets.
+        /// </summary>
+        public static IFace2 FindPlanarFaceNear(
+            IModelDoc2 doc, double nx, double ny, double nz,
+            double targetXMm, double targetYMm, double targetZMm,
+            string ownerFeatureNameContains = null)
+        {
+            double len = Math.Sqrt(nx * nx + ny * ny + nz * nz);
+            if (len < 1e-9) return null;
+            nx /= len; ny /= len; nz /= len;
+
+            IFace2 best = null;
+            double bestDistSq = double.PositiveInfinity;
+
+            foreach (IBody2 body in GetSolidBodies(doc))
+            {
+                object[] faces = (object[])body.GetFaces();
+                if (faces == null) continue;
+                foreach (object fo in faces)
+                {
+                    IFace2 face = fo as IFace2;
+                    if (face == null) continue;
+                    ISurface surf = (ISurface)face.GetSurface();
+                    if (surf == null || !surf.IsPlane()) continue;
+                    double[] p = (double[])surf.PlaneParams;
+                    if (p == null || p.Length < 6) continue;
+                    double fnx = p[0], fny = p[1], fnz = p[2];
+                    if (face.FaceInSurfaceSense()) { fnx = -fnx; fny = -fny; fnz = -fnz; }
+                    if (fnx * nx + fny * ny + fnz * nz < 0.96) continue;
+
+                    if (!string.IsNullOrEmpty(ownerFeatureNameContains))
+                    {
+                        IFeature owner = (IFeature)face.GetFeature();
+                        if (owner == null || owner.Name.IndexOf(ownerFeatureNameContains, StringComparison.OrdinalIgnoreCase) < 0)
+                            continue;
+                    }
+
+                    double[] box = (double[])face.GetBox();
+                    if (box == null || box.Length < 6) continue;
+                    double cx = M2MM(0.5 * (box[0] + box[3]));
+                    double cy = M2MM(0.5 * (box[1] + box[4]));
+                    double cz = M2MM(0.5 * (box[2] + box[5]));
+                    double d2 = (cx - targetXMm) * (cx - targetXMm) + (cy - targetYMm) * (cy - targetYMm) + (cz - targetZMm) * (cz - targetZMm);
+                    if (d2 < bestDistSq)
+                    {
+                        bestDistSq = d2;
+                        best = face;
+                    }
+                }
+            }
+            return best;
+        }
+
+        /// <summary>
+        /// Multi-criteria planar face selector inside an Assembly component (filters by local normal, optional owning feature name, and nearest 3D local centroid).
+        /// </summary>
+        public static bool SelectComponentFaceNear(
+            IModelDoc2 asmDoc, IComponent2 comp, double nx, double ny, double nz,
+            double localXMm, double localYMm, double localZMm,
+            string ownerFeatureNameContains = null, bool append = false, int mark = 1)
+        {
+            if (asmDoc == null || comp == null) return false;
+            double len = Math.Sqrt(nx * nx + ny * ny + nz * nz);
+            if (len < 1e-9) return false;
+            nx /= len; ny /= len; nz /= len;
+
+            IFace2 best = null;
+            double bestDistSq = double.PositiveInfinity;
+            object bodyInfo;
+            object[] bodies = (object[])comp.GetBodies3((int)swBodyType_e.swSolidBody, out bodyInfo);
+            if (bodies == null) return false;
+
+            foreach (object bo in bodies)
+            {
+                IBody2 body = bo as IBody2;
+                if (body == null) continue;
+                object[] faces = (object[])body.GetFaces();
+                if (faces == null) continue;
+                foreach (object fo in faces)
+                {
+                    IFace2 face = fo as IFace2;
+                    if (face == null) continue;
+                    ISurface surf = (ISurface)face.GetSurface();
+                    if (surf == null || !surf.IsPlane()) continue;
+                    double[] p = (double[])surf.PlaneParams;
+                    if (p == null || p.Length < 6) continue;
+                    double fnx = p[0], fny = p[1], fnz = p[2];
+                    if (face.FaceInSurfaceSense()) { fnx = -fnx; fny = -fny; fnz = -fnz; }
+                    if (fnx * nx + fny * ny + fnz * nz < 0.96) continue;
+
+                    if (!string.IsNullOrEmpty(ownerFeatureNameContains))
+                    {
+                        IFeature owner = (IFeature)face.GetFeature();
+                        if (owner == null || owner.Name.IndexOf(ownerFeatureNameContains, StringComparison.OrdinalIgnoreCase) < 0)
+                            continue;
+                    }
+
+                    double[] box = (double[])face.GetBox();
+                    if (box == null || box.Length < 6) continue;
+                    double cx = M2MM(0.5 * (box[0] + box[3]));
+                    double cy = M2MM(0.5 * (box[1] + box[4]));
+                    double cz = M2MM(0.5 * (box[2] + box[5]));
+                    double d2 = (cx - localXMm) * (cx - localXMm) + (cy - localYMm) * (cy - localYMm) + (cz - localZMm) * (cz - localZMm);
+                    if (d2 < bestDistSq)
+                    {
+                        bestDistSq = d2;
+                        best = face;
+                    }
+                }
+            }
+            return best != null && SelectEntity(asmDoc, best, append, mark);
+        }
+
+        /// <summary>
+        /// Creates a named Reference Coordinate System at exact 3D coordinates (oxMm, oyMm, ozMm) for 1-shot 6-DOF assembly mating!
+        /// </summary>
+        public static IFeature CreateNamedCoordinateSystem(IModelDoc2 doc, double oxMm, double oyMm, double ozMm, string csName)
+        {
+            doc.ClearSelection2(true);
+            doc.SketchManager.Insert3DSketch(true);
+            ISketchPoint pt = doc.SketchManager.CreatePoint(MM(oxMm), MM(oyMm), MM(ozMm));
+            doc.SketchManager.Insert3DSketch(true); // exit 3D sketch
+            IFeature skFeat = GetLastFeature(doc);
+            if (skFeat != null) skFeat.Name = csName + "_原点草图";
+
+            doc.ClearSelection2(true);
+            SelectData sd = (SelectData)((ISelectionMgr)doc.SelectionManager).CreateSelectData();
+            sd.Mark = 1;
+            if (pt != null) pt.Select4(false, sd);
+
+            IFeature csFeat = doc.FeatureManager.InsertCoordinateSystem(false, false, false);
+            if (csFeat == null) throw new InvalidOperationException("InsertCoordinateSystem failed: " + csName);
+            if (!string.IsNullOrEmpty(csName)) csFeat.Name = csName;
+            doc.ClearSelection2(true);
+            LiveRefresh(doc, false);
+            return csFeat;
+        }
+
+        /// <summary>
+        /// Selects a named Coordinate System ("CoordSys") inside an assembly component without fragile string paths.
+        /// </summary>
+        public static bool SelectComponentCoordinateSystem(IModelDoc2 asmDoc, IComponent2 comp, string csName, bool append = false, int mark = 1)
+        {
+            if (asmDoc == null || comp == null || string.IsNullOrEmpty(csName)) return false;
+            if (!append) asmDoc.ClearSelection2(true);
+            IFeature f = (IFeature)comp.FirstFeature();
+            while (f != null)
+            {
+                if (f.GetTypeName2() == "CoordSys" && string.Equals(f.Name, csName, StringComparison.OrdinalIgnoreCase))
+                {
+                    SelectData sd = (SelectData)((ISelectionMgr)asmDoc.SelectionManager).CreateSelectData();
+                    sd.Mark = mark;
+                    return ((IEntity)f).Select4(append, sd);
+                }
+                f = (IFeature)f.GetNextFeature();
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Locks all 6 DOFs between two assembly components in a single deterministic Coordinate-System Mate (swMateCOORDINATE)!
+        /// </summary>
+        public static IMate2 AddCoordinateSystemMate(IModelDoc2 asmDoc, IComponent2 compA, string csNameA, IComponent2 compB, string csNameB)
+        {
+            if (!SelectComponentCoordinateSystem(asmDoc, compA, csNameA, false, 1))
+                throw new InvalidOperationException("CoordinateSystem not found on compA: " + csNameA);
+            if (!SelectComponentCoordinateSystem(asmDoc, compB, csNameB, true, 1))
+                throw new InvalidOperationException("CoordinateSystem not found on compB: " + csNameB);
+            return AddMateOnSelected(asmDoc, swMateType_e.swMateCOORDINATE, swMateAlign_e.swMateAlignALIGNED);
+        }
+
+        /// <summary>
+        /// Converts the active closed sketch into a Sheet Metal Base Flange (钣金基体法兰) with K-factor bend allowance.
+        /// </summary>
+        public static IFeature CreateSheetMetalBaseFlange(
+            IModelDoc2 doc, double thicknessMm, double bendRadiusMm = 2.0, double kFactor = 0.5,
+            bool reverseDir = false, string featName = null)
+        {
+            CustomBendAllowance cba = doc.FeatureManager.CreateCustomBendAllowance();
+            cba.Type = (int)swBendAllowanceTypes_e.swBendAllowanceKFactor;
+            cba.KFactor = kFactor;
+
+            IFeature feat = doc.FeatureManager.InsertSheetMetalBaseFlange2(
+                MM(thicknessMm), reverseDir, MM(bendRadiusMm),
+                0.0, 0.0, false, 0, 0, 1, cba,
+                true, (int)swSheetMetalReliefTypes_e.swSheetMetalReliefRectangular,
+                0.0, 0.0, 0.5, true, true, true, true);
+            if (feat == null) throw new InvalidOperationException("CreateSheetMetalBaseFlange failed: " + featName);
+            if (!string.IsNullOrEmpty(featName)) feat.Name = featName;
+            doc.ClearSelection2(true);
+            LiveRefresh(doc, true);
+            return feat;
+        }
+
+        /// <summary>
+        /// Adds a Sheet Metal Edge Flange (钣金边线法兰折弯) along one or more linear sheet edges.
+        /// </summary>
+        public static IFeature AddSheetMetalEdgeFlange(
+            IModelDoc2 doc, IEdge[] flangeEdges, double lengthMm, double angleDeg = 90.0,
+            double bendRadiusMm = 2.0, bool flipDir = false, double kFactor = 0.5, string featName = null)
+        {
+            if (flangeEdges == null || flangeEdges.Length == 0)
+                throw new ArgumentException("AddSheetMetalEdgeFlange requires at least one linear edge.");
+            CustomBendAllowance cba = doc.FeatureManager.CreateCustomBendAllowance();
+            cba.Type = (int)swBendAllowanceTypes_e.swBendAllowanceKFactor;
+            cba.KFactor = kFactor;
+
+            object[] edgeObjs = new object[flangeEdges.Length];
+            for (int i = 0; i < flangeEdges.Length; i++) edgeObjs[i] = flangeEdges[i];
+
+            int opts = (int)swInsertEdgeFlangeOptions_e.swInsertEdgeFlangeUseDefaultRelief;
+            if (flipDir) opts |= (int)swInsertEdgeFlangeOptions_e.swInsertEdgeFlangeFlipDir;
+
+            IFeature feat = doc.FeatureManager.InsertSheetMetalEdgeFlange2(
+                edgeObjs, null, opts, DEG(angleDeg), MM(bendRadiusMm),
+                (int)swFlangePositionTypes_e.swFlangePositionTypeMaterialInside,
+                MM(lengthMm), (int)swSheetMetalReliefTypes_e.swSheetMetalReliefRectangular,
+                0.5, 0.0, 0.0, 0, cba);
+            if (feat == null) throw new InvalidOperationException("AddSheetMetalEdgeFlange failed: " + featName);
+            if (!string.IsNullOrEmpty(featName)) feat.Name = featName;
+            doc.ClearSelection2(true);
+            LiveRefresh(doc, true);
+            return feat;
+        }
+
+        /// <summary>
+        /// Exports a 1:1 unfolded Sheet Metal Flat Pattern DXF/DWG (with optional bend lines) for laser cutting or AutoCAD detailing.
+        /// </summary>
+        public static string ExportSheetMetalFlatPatternDxf(IModelDoc2 doc, string outDxfPath, bool includeBendLines = true)
+        {
+            if (doc == null || doc.GetType() != (int)swDocumentTypes_e.swDocPART)
+                throw new InvalidOperationException("ExportSheetMetalFlatPatternDxf requires an active Part document.");
+            string modelPath = doc.GetPathName();
+            if (string.IsNullOrEmpty(modelPath))
+                throw new InvalidOperationException("Save the sheet metal .SLDPRT before exporting its flat pattern.");
+
+            string fullOut = ResolveOutputPath(outDxfPath, ".dxf");
+            string dir = Path.GetDirectoryName(fullOut);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            if (File.Exists(fullOut)) { try { File.Delete(fullOut); } catch { } }
+
+            // Bit 0 (1) = Geometry, Bit 2 (4) = Bend Lines -> 5 = Geometry + Bend Lines
+            int smOpts = includeBendLines ? 5 : 1;
+            bool ok = ((IPartDoc)doc).ExportToDWG2(
+                fullOut, modelPath,
+                (int)swExportToDWG_e.swExportToDWG_ExportSheetMetal,
+                true, null, false, false, smOpts, null);
+            if (!ok || !File.Exists(fullOut))
+                throw new InvalidOperationException("ExportToDWG2 flat pattern export failed for: " + fullOut);
+            return fullOut;
+        }
+        #endregion
+
+        #region v4.0 3D-to-2D Drawing Projection (.SLDDRW) & 1:1 DWG Linkage
+        /// <summary>
+        /// Creates a clean SolidWorks Drawing (.SLDDRW) configured to GB First-Angle (default) or Third-Angle projection
+        /// with blank border (swDwgTemplateNone=12) so exported 1:1 DWGs integrate cleanly into AutoCAD GB frames.
+        /// </summary>
+        public static IModelDoc2 NewDrawing(ISldWorks sw, string sheetSize = "A3", bool firstAngle = true, double scaleNum = 1.0, double scaleDen = 1.0)
+        {
+            _lastSw = sw;
+            EnforceForegroundVisible(sw);
+            string tpl = ResolveTemplate(sw, swDocumentTypes_e.swDocDRAWING);
+
+            string s = (sheetSize ?? "A3").ToUpperInvariant();
+            double wMm = 420, hMm = 297;
+            int paperEnum = (int)swDwgPaperSizes_e.swDwgPaperA3size;
+            if (s == "A4" || s == "A4L") { wMm = 297; hMm = 210; paperEnum = (int)swDwgPaperSizes_e.swDwgPaperA4size; }
+            else if (s == "A4P") { wMm = 210; hMm = 297; paperEnum = (int)swDwgPaperSizes_e.swDwgPaperA4sizeVertical; }
+            else if (s == "A2") { wMm = 594; hMm = 420; paperEnum = (int)swDwgPaperSizes_e.swDwgPaperA2size; }
+            else if (s == "A1") { wMm = 841; hMm = 594; paperEnum = (int)swDwgPaperSizes_e.swDwgPaperA1size; }
+            else if (s == "A0") { wMm = 1189; hMm = 841; paperEnum = (int)swDwgPaperSizes_e.swDwgPaperA0size; }
+
+            IModelDoc2 drwDoc = (IModelDoc2)sw.NewDocument(tpl, paperEnum, MM(wMm), MM(hMm));
+            if (drwDoc == null) throw new InvalidOperationException("NewDocument failed for Drawing template: " + tpl);
+
+            IDrawingDoc drw = (IDrawingDoc)drwDoc;
+            ISheet sheet = (ISheet)drw.GetCurrentSheet();
+            if (sheet != null)
+            {
+                // Template = 12 (swDwgTemplateNone) keeps sheet pure geometry with no conflicting default SW border
+                sheet.SetProperties2(paperEnum, 12, scaleNum, scaleDen, firstAngle, MM(wMm), MM(hMm), false);
+            }
+            drwDoc.EditRebuild3();
+            LiveRefresh(drwDoc, false);
+            return drwDoc;
+        }
+
+        /// <summary>
+        /// End-to-end 3D-to-2D Bridge: projects any .SLDPRT / .SLDASM into exact GB First-Angle orthogonal views (Front/Top/Left + optional Iso),
+        /// optionally inserts 3D driving dimensions & saves .SLDDRW, and exports a 1:1 true-scale .DWG ready for AutoCAD GB detailing!
+        /// </summary>
+        public static SwDrawingProjectionResult Project3DToDrawingAndDwg(
+            ISldWorks sw,
+            string modelPath = null,
+            string outDwgPath = null,
+            string outSlddrwPath = null,
+            string sheetSize = "A3",
+            bool firstAngle = true,
+            bool includeIso = true,
+            bool insertModelDims = false,
+            bool includeHiddenLines = true,
+            double scaleNum = 1.0,
+            double scaleDen = 1.0)
+        {
+            _lastSw = sw;
+            EnforceForegroundVisible(sw);
+
+            string fullModel = null;
+            if (!string.IsNullOrEmpty(modelPath))
+            {
+                fullModel = ResolveOutputPath(modelPath);
+                if (!File.Exists(fullModel) && File.Exists(Path.GetFullPath(modelPath))) fullModel = Path.GetFullPath(modelPath);
+                if (!File.Exists(fullModel)) throw new FileNotFoundException("3D model not found for projection: " + fullModel);
+                // Ensure model is loaded in memory
+                OpenDocument(sw, fullModel, false);
+            }
+            else
+            {
+                IModelDoc2 active = (IModelDoc2)sw.ActiveDoc;
+                if (active == null || active.GetType() == (int)swDocumentTypes_e.swDocDRAWING)
+                    throw new InvalidOperationException("Specify modelPath or activate a saved .SLDPRT/.SLDASM first.");
+                fullModel = active.GetPathName();
+                if (string.IsNullOrEmpty(fullModel))
+                    throw new InvalidOperationException("Active 3D model must be saved before projecting to drawing.");
+            }
+
+            IModelDoc2 drwDoc = NewDrawing(sw, sheetSize, firstAngle, scaleNum, scaleDen);
+            IDrawingDoc drw = (IDrawingDoc)drwDoc;
+
+            bool created = firstAngle ? drw.Create1stAngleViews2(fullModel) : drw.Create3rdAngleViews2(fullModel);
+            if (!created) throw new InvalidOperationException("Failed to create standard orthogonal drawing views for: " + fullModel);
+
+            double sheetW = 0.420, sheetH = 0.297;
+            ISheet sheet = (ISheet)drw.GetCurrentSheet();
+            if (sheet != null) sheet.GetSize(ref sheetW, ref sheetH);
+
+            if (includeIso)
+            {
+                IView iso = drw.CreateDrawViewFromModelView3(fullModel, "*等轴测", sheetW * 0.76, sheetH * 0.74, 0.0);
+                if (iso == null) drw.CreateDrawViewFromModelView3(fullModel, "*Isometric", sheetW * 0.76, sheetH * 0.74, 0.0);
+            }
+
+            // Collect views & apply display mode (Hidden Lines Visible = swHIDDEN for GB orthogonal views)
+            var viewNames = new List<string>();
+            object viewsObj = drw.GetViews();
+            if (viewsObj is object[])
+            {
+                object[] sheetsArr = (object[])viewsObj;
+                if (sheetsArr.Length > 0 && sheetsArr[0] is object[])
+                {
+                    object[] vArr = (object[])sheetsArr[0];
+                    for (int i = 1; i < vArr.Length; i++) // index 0 is the sheet itself
+                    {
+                        IView v = vArr[i] as IView;
+                        if (v == null) continue;
+                        string vn = v.GetName2();
+                        viewNames.Add(vn);
+                        int dispMode = includeHiddenLines ? (int)swDisplayMode_e.swHIDDEN : (int)swDisplayMode_e.swHIDDEN_GREYED;
+                        try { v.SetDisplayMode4(false, dispMode, false, true, true); } catch { }
+                    }
+                }
+            }
+
+            if (insertModelDims)
+            {
+                try
+                {
+                    drw.InsertModelAnnotations3(0, (int)swInsertAnnotation_e.swInsertDimensions, true, false, false, true);
+                }
+                catch { }
+            }
+
+            drwDoc.EditRebuild3();
+            LiveRefresh(drwDoc, false);
+
+            // Optional save .SLDDRW
+            string savedDrw = null;
+            if (!string.IsNullOrEmpty(outSlddrwPath))
+            {
+                savedDrw = ResolveOutputPath(outSlddrwPath, ".SLDDRW");
+                SaveDocument(drwDoc, savedDrw, sw);
+            }
+
+            // Force 1:1 true-scale DWG export without popups
+            sw.SetUserPreferenceIntegerValue((int)swUserPreferenceIntegerValue_e.swDxfOutputNoScale, 1);
+            sw.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swDXFDontShowMap, true);
+            sw.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swDxfExportSplinesAsSplines, true);
+            sw.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swDXFHighQualityExport, true);
+
+            string cadDefaultDir = System.Environment.GetEnvironmentVariable("ACAD_AI_OUTPUT_DIR");
+            if (string.IsNullOrEmpty(cadDefaultDir))
+                cadDefaultDir = Path.Combine(System.Environment.GetFolderPath(System.Environment.SpecialFolder.DesktopDirectory), "CAD");
+            if (!Directory.Exists(cadDefaultDir)) Directory.CreateDirectory(cadDefaultDir);
+
+            string targetDwg;
+            if (string.IsNullOrEmpty(outDwgPath))
+            {
+                targetDwg = Path.Combine(cadDefaultDir, Path.GetFileNameWithoutExtension(fullModel) + "_sw_proj.dwg");
+            }
+            else if (!Path.IsPathRooted(outDwgPath) && outDwgPath.IndexOf('\\') < 0 && outDwgPath.IndexOf('/') < 0)
+            {
+                targetDwg = Path.Combine(cadDefaultDir, outDwgPath);
+            }
+            else
+            {
+                targetDwg = Path.GetFullPath(outDwgPath);
+            }
+
+            string dwgDir = Path.GetDirectoryName(targetDwg);
+            if (!string.IsNullOrEmpty(dwgDir) && !Directory.Exists(dwgDir)) Directory.CreateDirectory(dwgDir);
+            if (File.Exists(targetDwg)) { try { File.Delete(targetDwg); } catch { } }
+
+            int errs = 0, warns = 0;
+            bool ok = drwDoc.Extension.SaveAs(
+                targetDwg,
+                (int)swSaveAsVersion_e.swSaveAsCurrentVersion,
+                (int)swSaveAsOptions_e.swSaveAsOptions_Silent,
+                null, ref errs, ref warns);
+            if (!ok || !File.Exists(targetDwg))
+                throw new InvalidOperationException(string.Format("Export drawing to DWG failed for {0} (err={1}, warn={2})", targetDwg, errs, warns));
+
+            LiveRefresh(drwDoc, false);
+            return new SwDrawingProjectionResult
+            {
+                ModelPath = fullModel,
+                SlddrwPath = savedDrw,
+                DwgPath = targetDwg,
+                ProjectionStandard = firstAngle ? "GB_FirstAngle" : "ThirdAngle",
+                SheetSize = sheetSize,
+                ViewCount = viewNames.Count,
+                ViewNames = viewNames,
+                ScaleRatio = string.Format("{0}:{1}", scaleNum, scaleDen)
+            };
+        }
+
+        /// <summary>
+        /// Draws a section cutting line on an existing drawing view and creates a live 3D-linked Section View (剖视图).
+        /// Coordinates are in drawing sheet millimeters (origin at bottom-left of sheet).
+        /// </summary>
+        public static IView CreateSectionViewOnDrawing(
+            IModelDoc2 drwDoc, IView parentView,
+            double x1Mm, double y1Mm, double x2Mm, double y2Mm,
+            double targetXMm, double targetYMm, bool flipDir = false, string label = "A")
+        {
+            if (drwDoc == null || parentView == null) throw new ArgumentNullException("drwDoc/parentView");
+            IDrawingDoc drw = (IDrawingDoc)drwDoc;
+            drw.ActivateView(parentView.GetName2());
+            ISketchSegment line = drwDoc.SketchManager.CreateLine(MM(x1Mm), MM(y1Mm), 0, MM(x2Mm), MM(y2Mm), 0);
+            if (line == null) throw new InvalidOperationException("Failed to create section cutting line.");
+            drwDoc.ClearSelection2(true);
+            line.Select4(false, null);
+
+            IView secView = drw.CreateSectionViewAt5(MM(targetXMm), MM(targetYMm), 0.0, label, flipDir ? 1 : 0, null, 0.0);
+            if (secView == null) throw new InvalidOperationException("CreateSectionViewAt5 failed for label: " + label);
+            drwDoc.EditRebuild3();
+            LiveRefresh(drwDoc, false);
+            return secView;
         }
         #endregion
 

@@ -109,6 +109,14 @@ namespace CadAi.AutoCadEngine
                         { "savedPath", target }
                     }));
                 }
+                else if (cmd == "import-sw-dwg" && args.Length >= 2)
+                {
+                    string srcDwg = args[1];
+                    string sheet = (args.Length >= 3 && !args[2].StartsWith("--")) ? args[2] : "A3";
+                    string pName = (args.Length >= 4 && !args[3].StartsWith("--")) ? args[3] : Path.GetFileNameWithoutExtension(srcDwg);
+                    var res = AcadCore.ImportSwProjectedDwg(app, srcDwg, sheet, pName);
+                    Console.WriteLine(_json.Serialize(res));
+                }
                 else if (cmd == "exec" && args.Length >= 2)
                 {
                     string scriptPath = Path.GetFullPath(args[1]);
@@ -173,6 +181,7 @@ namespace CadAi.AutoCadEngine
             Console.WriteLine("  AcadEngine.exe inspect [preview.png]");
             Console.WriteLine("  AcadEngine.exe render <preview.png>");
             Console.WriteLine("  AcadEngine.exe save <output.dwg>");
+            Console.WriteLine("  AcadEngine.exe import-sw-dwg <projected.dwg> [A3|A2] [partName]");
             Console.WriteLine("  AcadEngine.exe exec <script.cs>");
         }
 
@@ -192,7 +201,7 @@ namespace CadAi.AutoCadEngine
             catch { }
 
             return _json.Serialize(new Dictionary<string, object> {
-                { "engine", "AutoCAD 2D Live Engine v3.1" },
+                { "engine", "AutoCAD 2D Live Engine v4.0" },
                 { "connected", true },
                 { "startedNewProcess", started },
                 { "version", Convert.ToString(app.Version) },
@@ -284,7 +293,7 @@ namespace CadAi.AutoCadEngine
                     SendMcpResult(id, new Dictionary<string, object> {
                         { "protocolVersion", "2024-11-05" },
                         { "capabilities", new Dictionary<string, object> { { "tools", new Dictionary<string, object>() } } },
-                        { "serverInfo", new Dictionary<string, object> { { "name", "autocad-2d-engine-mcp" }, { "version", "3.1.0" } } }
+                        { "serverInfo", new Dictionary<string, object> { { "name", "autocad-2d-engine-mcp" }, { "version", "4.0.0" } } }
                     });
                 }
                 else if (method == "notifications/initialized" || id == null)
@@ -345,6 +354,16 @@ namespace CadAi.AutoCadEngine
             list.Add(MakeTool("acad_save", "Save active AutoCAD drawing to a .dwg file.",
                 new Dictionary<string, object> { { "savePath", Prop("string", "Output .dwg file path") } },
                 new string[] { "savePath" }));
+            list.Add(MakeTool("acad_import_sw_dwg", "Open a 1:1 .DWG projected from SolidWorks (sw_project_to_dwg), normalize its views onto GB 8 layers, center them inside a GB sheet frame & title block, and register all view bounds into the v4.0 Global Layout Solver.",
+                new Dictionary<string, object> {
+                    { "projectedDwgPath", Prop("string", "Path to 1:1 .dwg exported from SolidWorks") },
+                    { "sheetSize", Prop("string", "GB sheet size: A4, A3 (default), A2, A1, A0") },
+                    { "partName", Prop("string", "Part or assembly name for title block") },
+                    { "drawingCode", Prop("string", "Drawing number/code for title block") },
+                    { "material", Prop("string", "Material name (default 45钢)") },
+                    { "scale", Prop("string", "Scale label (default 1:1)") }
+                },
+                new string[] { "projectedDwgPath" }));
             list.Add(MakeTool("acad_exec_csharp", "Compile and execute C# 2D drafting code against live AutoCAD using AcadCore helpers (public class AcadScript { public static string Run(dynamic app) { ... } }).",
                 new Dictionary<string, object> { { "csharpCode", Prop("string", "C# source code") } },
                 new string[] { "csharpCode" }));
@@ -388,6 +407,17 @@ namespace CadAi.AutoCadEngine
                 string sp = Convert.ToString(args["savePath"]);
                 AcadCore.SaveDrawing(doc, sp);
                 return _json.Serialize(new Dictionary<string, object> { { "ok", true }, { "savedPath", sp } });
+            }
+            if (name == "acad_import_sw_dwg")
+            {
+                string src = Convert.ToString(args["projectedDwgPath"]);
+                string sheet = (args.ContainsKey("sheetSize") && args["sheetSize"] != null) ? Convert.ToString(args["sheetSize"]) : "A3";
+                string pName = (args.ContainsKey("partName") && args["partName"] != null) ? Convert.ToString(args["partName"]) : Path.GetFileNameWithoutExtension(src);
+                string dCode = (args.ContainsKey("drawingCode") && args["drawingCode"] != null) ? Convert.ToString(args["drawingCode"]) : "SW-01";
+                string mat = (args.ContainsKey("material") && args["material"] != null) ? Convert.ToString(args["material"]) : "45钢";
+                string sc = (args.ContainsKey("scale") && args["scale"] != null) ? Convert.ToString(args["scale"]) : "1:1";
+                var res = AcadCore.ImportSwProjectedDwg(app, src, sheet, pName, dCode, mat, sc);
+                return _json.Serialize(res);
             }
             if (name == "acad_exec_csharp")
             {

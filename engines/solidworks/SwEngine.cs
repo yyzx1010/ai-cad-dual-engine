@@ -120,6 +120,18 @@ namespace CadAi.SolidWorksEngine
                         { "exportedPath", target }
                     }));
                 }
+                else if (cmd == "project-dwg")
+                {
+                    string modelArg = (args.Length >= 2 && !args[1].StartsWith("--")) ? args[1] : null;
+                    string dwgArg = (args.Length >= 3 && !args[2].StartsWith("--")) ? args[2] : null;
+                    string drwArg = GetOptionValue(args, "--drw", 0);
+                    string sheetArg = GetOptionValue(args, "--sheet", 0) ?? "A3";
+                    bool insertDims = HasFlag(args, "--dims");
+                    bool thirdAngle = HasFlag(args, "--third-angle");
+                    SwDrawingProjectionResult proj = SwCore.Project3DToDrawingAndDwg(
+                        sw, modelArg, dwgArg, drwArg, sheetArg, !thirdAngle, true, insertDims, true);
+                    Console.WriteLine(_json.Serialize(proj));
+                }
                 else if (cmd == "exec" && args.Length >= 2)
                 {
                     string scriptFile = Path.GetFullPath(args[1]);
@@ -200,6 +212,7 @@ namespace CadAi.SolidWorksEngine
             Console.WriteLine("  SwEngine.exe inspect [previewDir] [baseName]");
             Console.WriteLine("  SwEngine.exe set-dim <D1@Sketch1> <value> [--deg]");
             Console.WriteLine("  SwEngine.exe export <output.STEP/.STL/.IGES>");
+            Console.WriteLine("  SwEngine.exe project-dwg [model.SLDPRT] [out.dwg] [--drw out.SLDDRW] [--sheet A3] [--dims]");
             Console.WriteLine("  SwEngine.exe exec <script.cs>");
         }
 
@@ -207,7 +220,7 @@ namespace CadAi.SolidWorksEngine
         {
             IModelDoc2 doc = (IModelDoc2)sw.ActiveDoc;
             return _json.Serialize(new Dictionary<string, object> {
-                { "engine", "SolidWorks 3D Engine v3.1" },
+                { "engine", "SolidWorks 3D Engine v4.0" },
                 { "connected", true },
                 { "startedNewProcess", started },
                 { "revision", sw.RevisionNumber() },
@@ -299,7 +312,7 @@ namespace CadAi.SolidWorksEngine
                     SendMcpResult(id, new Dictionary<string, object> {
                         { "protocolVersion", "2024-11-05" },
                         { "capabilities", new Dictionary<string, object> { { "tools", new Dictionary<string, object>() } } },
-                        { "serverInfo", new Dictionary<string, object> { { "name", "sw-3d-engine-mcp" }, { "version", "3.1.0" } } }
+                        { "serverInfo", new Dictionary<string, object> { { "name", "sw-3d-engine-mcp" }, { "version", "4.0.0" } } }
                     });
                 }
                 else if (method == "notifications/initialized" || id == null)
@@ -364,6 +377,15 @@ namespace CadAi.SolidWorksEngine
             list.Add(MakeTool("sw_export", "Export active SolidWorks model to STEP, IGES, STL, or PDF.",
                 new Dictionary<string, object> { { "targetPath", Prop("string", "Output file path with extension (.STEP, .STL, .IGES)") } },
                 new string[] { "targetPath" }));
+            list.Add(MakeTool("sw_project_to_dwg", "Project a 3D .SLDPRT/.SLDASM into exact GB First-Angle orthogonal drawing views (.SLDDRW) and export a 1:1 true-scale .DWG for AutoCAD GB detailing.",
+                new Dictionary<string, object> {
+                    { "modelPath", Prop("string", "Optional path to .SLDPRT/.SLDASM (defaults to active saved 3D model)") },
+                    { "outDwgPath", Prop("string", "Optional output .dwg path (defaults to Desktop\\CAD\\<name>_sw_proj.dwg)") },
+                    { "outSlddrwPath", Prop("string", "Optional path to also save native .SLDDRW drawing file") },
+                    { "sheetSize", Prop("string", "Drawing sheet size: A4, A3 (default), A2, A1, A0") },
+                    { "insertModelDims", Prop("boolean", "If true, auto-insert 3D driving model dimensions onto projected views") },
+                    { "includeIso", Prop("boolean", "Include isometric view (default true)") }
+                }));
             list.Add(MakeTool("sw_exec_csharp", "Compile and execute C# modeling script against live SolidWorks using SwCore helpers (public class SwScript { public static string Run(ISldWorks sw) { ... } }).",
                 new Dictionary<string, object> { { "csharpCode", Prop("string", "C# source code") } },
                 new string[] { "csharpCode" }));
@@ -415,6 +437,17 @@ namespace CadAi.SolidWorksEngine
                 string tp = Convert.ToString(args["targetPath"]);
                 SwCore.ExportExchangeFile(doc, tp);
                 return _json.Serialize(new Dictionary<string, object> { { "ok", true }, { "targetPath", tp } });
+            }
+            if (name == "sw_project_to_dwg")
+            {
+                string mPath = (args.ContainsKey("modelPath") && args["modelPath"] != null) ? Convert.ToString(args["modelPath"]) : null;
+                string dwgPath = (args.ContainsKey("outDwgPath") && args["outDwgPath"] != null) ? Convert.ToString(args["outDwgPath"]) : null;
+                string drwPath = (args.ContainsKey("outSlddrwPath") && args["outSlddrwPath"] != null) ? Convert.ToString(args["outSlddrwPath"]) : null;
+                string sheetSz = (args.ContainsKey("sheetSize") && args["sheetSize"] != null) ? Convert.ToString(args["sheetSize"]) : "A3";
+                bool insDims = args.ContainsKey("insertModelDims") && args["insertModelDims"] != null && Convert.ToBoolean(args["insertModelDims"]);
+                bool incIso = !args.ContainsKey("includeIso") || args["includeIso"] == null || Convert.ToBoolean(args["includeIso"]);
+                SwDrawingProjectionResult proj = SwCore.Project3DToDrawingAndDwg(sw, mPath, dwgPath, drwPath, sheetSz, true, incIso, insDims, true);
+                return _json.Serialize(proj);
             }
             if (name == "sw_exec_csharp")
             {

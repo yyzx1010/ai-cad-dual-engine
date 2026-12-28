@@ -2,10 +2,10 @@
 
 This repository provides two independent Windows foreground CAD engines (MCP JSON-RPC 2.0 + CLI):
 
-1. **SolidWorks 3D Engine (`sw-3d-engine` MCP tools: `sw_status`, `sw_open`, `sw_inspect`, `sw_set_dimension`, `sw_export`, `sw_exec_csharp`)**
+1. **SolidWorks 3D Engine (`sw-3d-engine` MCP tools: `sw_status`, `sw_open`, `sw_inspect`, `sw_set_dimension`, `sw_export`, `sw_project_to_dwg`, `sw_exec_csharp`)**
    * Prefer invoking MCP tools directly rather than launching `SwEngine.exe` inside a sandboxed shell (sandboxed shells may isolate GUI windows from the user's visible desktop).
    * Before generating SolidWorks 3D code, read `.agents/skills/sw-3d-modeling/SKILL.md`.
-2. **AutoCAD 2D Engine (`autocad-2d-engine` MCP tools: `acad_status`, `acad_new`, `acad_open`, `acad_inspect`, `acad_save`, `acad_exec_csharp`)**
+2. **AutoCAD 2D Engine (`autocad-2d-engine` MCP tools: `acad_status`, `acad_new`, `acad_open`, `acad_inspect`, `acad_save`, `acad_import_sw_dwg`, `acad_exec_csharp`)**
    * Prefer invoking MCP tools directly rather than launching `AcadEngine.exe` inside a sandboxed shell.
    * Before generating AutoCAD 2D drafting code, read `.agents/skills/acad-2d-drafting/SKILL.md`.
 

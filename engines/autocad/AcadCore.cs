@@ -277,6 +277,35 @@ namespace CadAi.AutoCadEngine
             return false;
         }
 
+        public Rect2D SheetSafeArea { get { return _sheetSafeArea; } }
+
+        public int ObstacleCount { get { return _obstacles.Count; } }
+
+        public Rect2D GetObstacle(int index) { return _obstacles[index]; }
+
+        public static bool SegmentsCross(double ax, double ay, double bx, double by, double cx, double cy, double dx, double dy)
+        {
+            // Fast AABB reject
+            if (Math.Max(ax, bx) < Math.Min(cx, dx) - 1e-6 || Math.Max(cx, dx) < Math.Min(ax, bx) - 1e-6 ||
+                Math.Max(ay, by) < Math.Min(cy, dy) - 1e-6 || Math.Max(cy, dy) < Math.Min(ay, by) - 1e-6)
+                return false;
+
+            double d1 = Cross(cx, cy, dx, dy, ax, ay);
+            double d2 = Cross(cx, cy, dx, dy, bx, by);
+            double d3 = Cross(ax, ay, bx, by, cx, cy);
+            double d4 = Cross(ax, ay, bx, by, dx, dy);
+
+            if (((d1 > 1e-6 && d2 < -1e-6) || (d1 < -1e-6 && d2 > 1e-6)) &&
+                ((d3 > 1e-6 && d4 < -1e-6) || (d3 < -1e-6 && d4 > 1e-6)))
+                return true;
+            return false;
+        }
+
+        private static double Cross(double ax, double ay, double bx, double by, double cx, double cy)
+        {
+            return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+        }
+
         public void RecordSmartPlacement(Rect2D box, bool wasShifted)
         {
             _obstacles.Add(box);
@@ -311,6 +340,631 @@ namespace CadAi.AutoCadEngine
             return Math.Max(textHeight * 2.0, w + extraStackW);
         }
     }
+
+    #region v4.0 Two-Stage Deferred Global Layout Solver (Inner-Small/Outer-Large, Chain Merge, Load Balance & Crossing Minimization)
+    public class QueuedLinearDim
+    {
+        public double X1, Y1, X2, Y2;
+        public string PreferDir; // "top" | "bottom" | "left" | "right" | "auto" | "auto_h" | "auto_v"
+        public double BaseOffset;
+        public double TierStep;
+        public string TextOverride;
+
+        // Solved output
+        public string SolvedDir;
+        public double SolvedX, SolvedY, SolvedRotDeg;
+        public int SolvedTier;
+        public bool ChainMerged;
+        public Rect2D SolvedBox;
+    }
+
+    public class QueuedBalloon
+    {
+        public double PartX, PartY;
+        public int ItemIndex;
+        public string PreferRail; // "top" | "bottom" | "left" | "right"
+
+        // Solved output
+        public double ShelfStartX, ShelfY;
+        public Rect2D SolvedBox;
+    }
+
+    public class LeaderCandidate
+    {
+        public double AnchorX, AnchorY;
+        public double ElbowX, ElbowY;
+        public double ShelfOrFrameX, ShelfOrFrameY;
+        public double ShelfWidth;
+        public Rect2D Box;
+        public double DistPenalty;
+        public double PrefPenalty;
+        public bool IsGdt;
+    }
+
+    public class QueuedFloatingNote
+    {
+        public bool IsGdt;
+        public double TipX, TipY;
+        public string PreferDirOrQuad;
+        public string TextOrSymbol;
+        public string GdtTolValue;
+        public string GdtDatum;
+        public double MinDist;
+        public double ShelfWidth;
+
+        public List<LeaderCandidate> Candidates = new List<LeaderCandidate>();
+        public int ChosenIdx;
+    }
+
+    public class GlobalLayoutReport
+    {
+        public int TotalLinearDims;
+        public int ChainMergedDims;
+        public int AutoBalancedDims;
+        public int TotalBalloons;
+        public int TotalLeaders;
+        public int TotalGdtFrames;
+        public int ResidualOverlaps;
+        public int ResidualLeaderCrossings;
+        public double SolveMs;
+
+        public override string ToString()
+        {
+            return string.Format(
+                "GlobalSolver(dims={0}, chainMerged={1}, autoBalanced={2}, balloons={3}, leaders={4}, gdt={5}, overlaps={6}, crossings={7}, {8:F1}ms)",
+                TotalLinearDims, ChainMergedDims, AutoBalancedDims, TotalBalloons, TotalLeaders, TotalGdtFrames,
+                ResidualOverlaps, ResidualLeaderCrossings, SolveMs);
+        }
+    }
+
+    public class AcadGlobalLayoutSolver
+    {
+        public readonly List<QueuedLinearDim> LinearDims = new List<QueuedLinearDim>();
+        public readonly List<QueuedBalloon> Balloons = new List<QueuedBalloon>();
+        public readonly List<QueuedFloatingNote> FloatingNotes = new List<QueuedFloatingNote>();
+
+        public void Clear()
+        {
+            LinearDims.Clear();
+            Balloons.Clear();
+            FloatingNotes.Clear();
+        }
+
+        public GlobalLayoutReport Solve(AcadLayoutEngine layout)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var rep = new GlobalLayoutReport();
+            rep.TotalLinearDims = LinearDims.Count;
+            rep.TotalBalloons = Balloons.Count;
+            foreach (var fn in FloatingNotes)
+            {
+                if (fn.IsGdt) rep.TotalGdtFrames++;
+                else rep.TotalLeaders++;
+            }
+
+            // Phase 1: 4-Side Load Balancing + GB Inner-Small/Outer-Large Sorting + Collinear Chain Merging
+            SolveLinearDimensions(layout, rep);
+
+            // Phase 2: Rail-Aligned Zero-Crossing Assembly Balloons
+            SolveAssemblyBalloons(layout);
+
+            // Phase 3: Global Energy Optimization (Coordinate Descent + Simulated Annealing) for Leaders & GD&T
+            SolveFloatingNotesGlobally(layout, rep);
+
+            sw.Stop();
+            rep.SolveMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2);
+            return rep;
+        }
+
+        private class TierSpan
+        {
+            public double Start, End;
+            public Rect2D Box;
+        }
+
+        private void SolveLinearDimensions(AcadLayoutEngine layout, GlobalLayoutReport rep)
+        {
+            var buckets = new Dictionary<string, List<QueuedLinearDim>> {
+                { "top", new List<QueuedLinearDim>() },
+                { "bottom", new List<QueuedLinearDim>() },
+                { "left", new List<QueuedLinearDim>() },
+                { "right", new List<QueuedLinearDim>() }
+            };
+
+            // First pass: assign fixed sides
+            var autoList = new List<QueuedLinearDim>();
+            foreach (var d in LinearDims)
+            {
+                string p = (d.PreferDir ?? "auto").ToLowerInvariant();
+                if (buckets.ContainsKey(p))
+                {
+                    d.SolvedDir = p;
+                    buckets[p].Add(d);
+                }
+                else
+                {
+                    autoList.Add(d);
+                }
+            }
+
+            // Second pass: load-balance "auto" / "auto_h" / "auto_v" dimensions across less crowded opposite sides
+            Rect2D safe = layout.SheetSafeArea;
+            foreach (var d in autoList)
+            {
+                string p = (d.PreferDir ?? "auto").ToLowerInvariant();
+                bool isVert = (p == "auto_v") || (p == "auto" && Math.Abs(d.Y2 - d.Y1) > Math.Abs(d.X2 - d.X1));
+                string sideA = isVert ? "left" : "top";
+                string sideB = isVert ? "right" : "bottom";
+
+                double roomA = isVert ? (Math.Min(d.X1, d.X2) - safe.MinX) : (safe.MaxY - Math.Max(d.Y1, d.Y2));
+                double roomB = isVert ? (safe.MaxX - Math.Max(d.X1, d.X2)) : (Math.Min(d.Y1, d.Y2) - safe.MinY);
+
+                double scoreA = buckets[sideA].Count * 14.0 - Math.Min(80.0, Math.Max(0.0, roomA)) * 0.25;
+                double scoreB = buckets[sideB].Count * 14.0 - Math.Min(80.0, Math.Max(0.0, roomB)) * 0.25;
+
+                d.SolvedDir = (scoreA <= scoreB) ? sideA : sideB;
+                buckets[d.SolvedDir].Add(d);
+                rep.AutoBalancedDims++;
+            }
+
+            // Third pass: within each side, sort ascending by span length (GB Inner-Small / Outer-Large) and merge collinear chains onto shared tiers!
+            foreach (var kv in buckets)
+            {
+                string dir = kv.Key;
+                List<QueuedLinearDim> list = kv.Value;
+                if (list.Count == 0) continue;
+
+                bool isVert = (dir == "left" || dir == "right");
+                list.Sort((a, b) => {
+                    double spanA = isVert ? Math.Abs(a.Y2 - a.Y1) : Math.Abs(a.X2 - a.X1);
+                    double spanB = isVert ? Math.Abs(b.Y2 - b.Y1) : Math.Abs(b.X2 - b.X1);
+                    int cmp = spanA.CompareTo(spanB);
+                    if (cmp != 0) return cmp;
+                    double sA = isVert ? Math.Min(a.Y1, a.Y2) : Math.Min(a.X1, a.X2);
+                    double sB = isVert ? Math.Min(b.Y1, b.Y2) : Math.Min(b.X1, b.X2);
+                    return sA.CompareTo(sB);
+                });
+
+                // Shared baseline coordinate per tier so collinear chain dims align perfectly on ONE straight line!
+                double groupAnchor = 0.0;
+                if (dir == "top") { groupAnchor = double.NegativeInfinity; foreach (var d in list) groupAnchor = Math.Max(groupAnchor, Math.Max(d.Y1, d.Y2)); }
+                else if (dir == "bottom") { groupAnchor = double.PositiveInfinity; foreach (var d in list) groupAnchor = Math.Min(groupAnchor, Math.Min(d.Y1, d.Y2)); }
+                else if (dir == "left") { groupAnchor = double.PositiveInfinity; foreach (var d in list) groupAnchor = Math.Min(groupAnchor, Math.Min(d.X1, d.X2)); }
+                else { groupAnchor = double.NegativeInfinity; foreach (var d in list) groupAnchor = Math.Max(groupAnchor, Math.Max(d.X1, d.X2)); }
+
+                var tierSpans = new Dictionary<int, List<TierSpan>>();
+                foreach (var d in list)
+                {
+                    double meas = isVert ? Math.Abs(d.Y2 - d.Y1) : Math.Abs(d.X2 - d.X1);
+                    string disp = string.IsNullOrEmpty(d.TextOverride)
+                        ? Math.Round(meas, 2).ToString(CultureInfo.InvariantCulture)
+                        : d.TextOverride;
+                    double txtW = AcadLayoutEngine.EstimateTextWidth(disp, 3.5);
+                    double txtH = disp.Contains("\\S") ? 6.2 : 4.5;
+
+                    double spanStart = isVert ? Math.Min(d.Y1, d.Y2) : Math.Min(d.X1, d.X2);
+                    double spanEnd = isVert ? Math.Max(d.Y1, d.Y2) : Math.Max(d.X1, d.X2);
+                    double mid = 0.5 * (spanStart + spanEnd);
+                    d.SolvedRotDeg = isVert ? 90.0 : 0.0;
+
+                    bool placed = false;
+                    for (int tier = 0; tier < 16; tier++)
+                    {
+                        double off = d.BaseOffset + tier * d.TierStep;
+                        double cx, cy;
+                        Rect2D textBox;
+                        if (dir == "top")
+                        {
+                            cx = mid; cy = groupAnchor + off;
+                            textBox = new Rect2D(cx - 0.5 * txtW, cy - 1.2, cx + 0.5 * txtW, cy + txtH, "GlobalDim:" + disp);
+                        }
+                        else if (dir == "bottom")
+                        {
+                            cx = mid; cy = groupAnchor - off;
+                            textBox = new Rect2D(cx - 0.5 * txtW, cy - 1.2, cx + 0.5 * txtW, cy + txtH, "GlobalDim:" + disp);
+                        }
+                        else if (dir == "left")
+                        {
+                            cx = groupAnchor - off; cy = mid;
+                            textBox = new Rect2D(cx - txtH, cy - 0.5 * txtW, cx + 1.2, cy + 0.5 * txtW, "GlobalDim:" + disp);
+                        }
+                        else
+                        {
+                            cx = groupAnchor + off; cy = mid;
+                            textBox = new Rect2D(cx - txtH, cy - 0.5 * txtW, cx + 1.2, cy + 0.5 * txtW, "GlobalDim:" + disp);
+                        }
+
+                        // Check span non-overlap against dims already sharing this tier (allows collinear chain sharing!)
+                        bool spanConflict = false;
+                        bool sharedTier = false;
+                        if (tierSpans.ContainsKey(tier))
+                        {
+                            foreach (var ts in tierSpans[tier])
+                            {
+                                // Overlap if interiors intersect (touching endpoints like [0..20] & [20..50] are ALLOWED to share!)
+                                if (spanStart < ts.End - 0.25 && spanEnd > ts.Start + 0.25)
+                                {
+                                    spanConflict = true;
+                                    break;
+                                }
+                                if (textBox.Inflate(1.0).Intersects(ts.Box))
+                                {
+                                    spanConflict = true;
+                                    break;
+                                }
+                            }
+                            if (!spanConflict && tierSpans[tier].Count > 0) sharedTier = true;
+                        }
+                        if (spanConflict) continue;
+
+                        // Check against static obstacles & previously committed dimensions on other sides
+                        if (!layout.HasCollision(textBox, 0.8))
+                        {
+                            d.SolvedX = cx; d.SolvedY = cy;
+                            d.SolvedTier = tier;
+                            d.SolvedBox = textBox;
+                            d.ChainMerged = sharedTier;
+                            if (sharedTier) rep.ChainMergedDims++;
+
+                            if (!tierSpans.ContainsKey(tier)) tierSpans[tier] = new List<TierSpan>();
+                            tierSpans[tier].Add(new TierSpan { Start = spanStart, End = spanEnd, Box = textBox });
+                            // Register full dimension-line span (not just text box) so subsequent balloons/leaders never sit on top of a dimension line!
+                            Rect2D fullSpanBox = isVert
+                                ? new Rect2D(cx - txtH, Math.Min(spanStart, cy - 0.5 * txtW), cx + 1.5, Math.Max(spanEnd, cy + 0.5 * txtW), "GlobalDimSpan:" + disp)
+                                : new Rect2D(Math.Min(spanStart, cx - 0.5 * txtW), cy - 1.5, Math.Max(spanEnd, cx + 0.5 * txtW), cy + txtH, "GlobalDimSpan:" + disp);
+                            layout.RecordSmartPlacement(fullSpanBox, tier > 0);
+                            placed = true;
+                            break;
+                        }
+                    }
+
+                    if (!placed)
+                    {
+                        double off = d.BaseOffset;
+                        d.SolvedX = isVert ? (dir == "left" ? groupAnchor - off : groupAnchor + off) : mid;
+                        d.SolvedY = isVert ? mid : (dir == "top" ? groupAnchor + off : groupAnchor - off);
+                        d.SolvedTier = 0;
+                        d.SolvedBox = new Rect2D(d.SolvedX - 5, d.SolvedY - 3, d.SolvedX + 5, d.SolvedY + 3, "GlobalDimFallback");
+                        layout.RecordSmartPlacement(d.SolvedBox, false);
+                    }
+                }
+            }
+        }
+
+        private void SolveAssemblyBalloons(AcadLayoutEngine layout)
+        {
+            if (Balloons.Count == 0) return;
+            var rails = new Dictionary<string, List<QueuedBalloon>> {
+                { "top", new List<QueuedBalloon>() },
+                { "bottom", new List<QueuedBalloon>() },
+                { "left", new List<QueuedBalloon>() },
+                { "right", new List<QueuedBalloon>() }
+            };
+
+            foreach (var b in Balloons)
+            {
+                string r = (b.PreferRail ?? "top").ToLowerInvariant();
+                if (!rails.ContainsKey(r)) r = "top";
+                rails[r].Add(b);
+            }
+
+            Rect2D safe = layout.SheetSafeArea;
+            foreach (var kv in rails)
+            {
+                string rail = kv.Key;
+                var list = kv.Value;
+                if (list.Count == 0) continue;
+
+                bool horizRail = (rail == "top" || rail == "bottom");
+                // Sort strictly by anchor coordinate so monotonic rail placement guarantees ZERO stem crossings!
+                if (horizRail) list.Sort((a, b) => a.PartX.CompareTo(b.PartX));
+                else list.Sort((a, b) => a.PartY.CompareTo(b.PartY));
+
+                double minSpacing = 12.0;
+                double[] pos = new double[list.Count];
+                for (int i = 0; i < list.Count; i++) pos[i] = horizRail ? list[i].PartX : list[i].PartY;
+
+                // Isotonic spacing relaxation: spread overlapping rail slots while staying close to anchors & inside sheet
+                for (int iter = 0; iter < 12; iter++)
+                {
+                    for (int i = 1; i < pos.Length; i++)
+                    {
+                        if (pos[i] - pos[i - 1] < minSpacing)
+                        {
+                            double mid = 0.5 * (pos[i] + pos[i - 1]);
+                            pos[i - 1] = mid - 0.5 * minSpacing;
+                            pos[i] = mid + 0.5 * minSpacing;
+                        }
+                    }
+                    double lo = horizRail ? (safe.MinX + 4.0) : (safe.MinY + 6.0);
+                    double hi = horizRail ? (safe.MaxX - 12.0) : (safe.MaxY - 10.0);
+                    if (pos[0] < lo)
+                    {
+                        double shift = lo - pos[0];
+                        for (int i = 0; i < pos.Length; i++) pos[i] += shift;
+                    }
+                    if (pos[pos.Length - 1] > hi)
+                    {
+                        double shift = pos[pos.Length - 1] - hi;
+                        for (int i = 0; i < pos.Length; i++) pos[i] -= shift;
+                    }
+                }
+
+                // Find nearest collision-free rail line outside views & dimensions
+                double baseCoord;
+                if (rail == "top") { baseCoord = double.NegativeInfinity; foreach (var b in list) baseCoord = Math.Max(baseCoord, b.PartY); }
+                else if (rail == "bottom") { baseCoord = double.PositiveInfinity; foreach (var b in list) baseCoord = Math.Min(baseCoord, b.PartY); }
+                else if (rail == "left") { baseCoord = double.PositiveInfinity; foreach (var b in list) baseCoord = Math.Min(baseCoord, b.PartX); }
+                else { baseCoord = double.NegativeInfinity; foreach (var b in list) baseCoord = Math.Max(baseCoord, b.PartX); }
+
+                double chosenRailCoord = baseCoord + ((rail == "top" || rail == "right") ? 22.0 : -22.0);
+                for (int step = 0; step < 20; step++)
+                {
+                    double off = 18.0 + step * 7.5;
+                    double rc = (rail == "top" || rail == "right") ? (baseCoord + off) : (baseCoord - off);
+                    bool allClear = true;
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        double sx = horizRail ? pos[i] : rc;
+                        double sy = horizRail ? rc : pos[i];
+                        Rect2D box = new Rect2D(sx, sy - 1.0, sx + 8.5, sy + 6.8, "BalloonRail");
+                        if (layout.HasCollision(box, 0.8)) { allClear = false; break; }
+                    }
+                    if (allClear)
+                    {
+                        chosenRailCoord = rc;
+                        break;
+                    }
+                }
+
+                for (int i = 0; i < list.Count; i++)
+                {
+                    list[i].ShelfStartX = horizRail ? pos[i] : chosenRailCoord;
+                    list[i].ShelfY = horizRail ? chosenRailCoord : pos[i];
+                    list[i].SolvedBox = new Rect2D(list[i].ShelfStartX, list[i].ShelfY - 1.0, list[i].ShelfStartX + 8.5, list[i].ShelfY + 6.8, "Balloon:" + list[i].ItemIndex);
+                    layout.RecordSmartPlacement(list[i].SolvedBox, false);
+                }
+            }
+        }
+
+        private void SolveFloatingNotesGlobally(AcadLayoutEngine layout, GlobalLayoutReport rep)
+        {
+            if (FloatingNotes.Count == 0) return;
+
+            // Step 1: Generate candidate pools for every leader note & GD&T frame
+            foreach (var fn in FloatingNotes)
+            {
+                fn.Candidates.Clear();
+                if (!fn.IsGdt)
+                {
+                    double sw = (fn.ShelfWidth > 0.0) ? fn.ShelfWidth : (AcadLayoutEngine.EstimateTextWidth(fn.TextOrSymbol, 3.5) + 3.0);
+                    double txtH = 5.5;
+                    string q = (fn.PreferDirOrQuad ?? "TR").ToUpperInvariant();
+                    string[] order = (q == "TL") ? new[] { "TL", "TR", "BL", "BR" }
+                                   : (q == "BR") ? new[] { "BR", "TR", "BL", "TL" }
+                                   : (q == "BL") ? new[] { "BL", "BR", "TL", "TR" }
+                                   : new[] { "TR", "BR", "TL", "BL" };
+                    double[] angleDegs = new[] { 40.0, 22.0, 58.0, 12.0, 72.0 };
+
+                    for (int qi = 0; qi < order.Length; qi++)
+                    {
+                        double sx = (order[qi][1] == 'R') ? 1.0 : -1.0;
+                        double sy = (order[qi][0] == 'T') ? 1.0 : -1.0;
+                        for (int step = 0; step < 6; step++)
+                        {
+                            double dist = fn.MinDist + step * 8.5;
+                            foreach (double a in angleDegs)
+                            {
+                                double rad = a * Math.PI / 180.0;
+                                double ex = fn.TipX + sx * dist * Math.Cos(rad);
+                                double ey = fn.TipY + sy * dist * Math.Sin(rad);
+                                double xMin = (sx > 0) ? ex : (ex - sw);
+                                double xMax = (sx > 0) ? (ex + sw) : ex;
+                                Rect2D box = new Rect2D(xMin, ey - 1.0, xMax, ey + txtH, "GlobalLeader:" + fn.TextOrSymbol);
+                                if (!layout.HasCollision(box, 1.0))
+                                {
+                                    double slicePen = layout.HasLeaderSegmentCollision(fn.TipX, fn.TipY, ex, ey, 0.5) ? 2000.0 : 0.0;
+                                    fn.Candidates.Add(new LeaderCandidate {
+                                        AnchorX = fn.TipX, AnchorY = fn.TipY,
+                                        ElbowX = ex, ElbowY = ey,
+                                        ShelfOrFrameX = ex, ShelfOrFrameY = ey,
+                                        ShelfWidth = sw,
+                                        Box = box,
+                                        DistPenalty = dist * 1.5 + slicePen,
+                                        PrefPenalty = qi * 25.0,
+                                        IsGdt = false
+                                    });
+                                }
+                            }
+                            if (fn.Candidates.Count >= 28) break;
+                        }
+                        if (fn.Candidates.Count >= 32) break;
+                    }
+                    if (fn.Candidates.Count == 0)
+                    {
+                        double ex = fn.TipX + fn.MinDist, ey = fn.TipY + fn.MinDist;
+                        fn.Candidates.Add(new LeaderCandidate {
+                            AnchorX = fn.TipX, AnchorY = fn.TipY, ElbowX = ex, ElbowY = ey,
+                            ShelfOrFrameX = ex, ShelfOrFrameY = ey, ShelfWidth = sw,
+                            Box = new Rect2D(ex, ey - 1.0, ex + sw, ey + txtH, "GlobalLeaderFallback"),
+                            DistPenalty = fn.MinDist * 2.0, PrefPenalty = 0.0, IsGdt = false
+                        });
+                    }
+                }
+                else
+                {
+                    double h = 7.0;
+                    double totalW = 7.0 + Math.Max(14.0, (fn.GdtTolValue ?? "").Length * 2.8 + 4.0) + (string.IsNullOrEmpty(fn.GdtDatum) ? 0.0 : 7.0);
+                    string pref = (fn.PreferDirOrQuad ?? "TR").ToUpperInvariant();
+                    string[] dirs = new[] { pref, "TR", "TL", "BR", "BL", "RIGHT", "LEFT", "TOP", "BOTTOM" };
+                    var seenDir = new HashSet<string>();
+                    int dIdx = 0;
+                    foreach (string d in dirs)
+                    {
+                        if (!seenDir.Add(d)) continue;
+                        for (int k = 0; k < 6; k++)
+                        {
+                            double off = fn.MinDist + k * 8.5;
+                            double fx, fy;
+                            if (d == "TOP" || d == "TR") { fx = fn.TipX + 8.0; fy = fn.TipY + off; }
+                            else if (d == "TL") { fx = fn.TipX - totalW - 8.0; fy = fn.TipY + off; }
+                            else if (d == "BOTTOM" || d == "BR") { fx = fn.TipX + 8.0; fy = fn.TipY - off - h; }
+                            else if (d == "BL") { fx = fn.TipX - totalW - 8.0; fy = fn.TipY - off - h; }
+                            else if (d == "LEFT") { fx = fn.TipX - off - totalW; fy = fn.TipY - 0.5 * h; }
+                            else { fx = fn.TipX + off; fy = fn.TipY - 0.5 * h; }
+
+                            Rect2D box = new Rect2D(fx, fy, fx + totalW, fy + h, "GlobalGDT:" + fn.TextOrSymbol);
+                            double ex = (fx >= fn.TipX) ? fx : (fx + totalW);
+                            double ey = fy + 0.5 * h;
+                            if (!layout.HasCollision(box, 1.0))
+                            {
+                                double slicePen = layout.HasLeaderSegmentCollision(fn.TipX, fn.TipY, ex, ey, 0.5) ? 2000.0 : 0.0;
+                                fn.Candidates.Add(new LeaderCandidate {
+                                    AnchorX = fn.TipX, AnchorY = fn.TipY, ElbowX = ex, ElbowY = ey,
+                                    ShelfOrFrameX = fx, ShelfOrFrameY = fy, ShelfWidth = totalW,
+                                    Box = box,
+                                    DistPenalty = off * 1.5 + slicePen,
+                                    PrefPenalty = dIdx * 28.0,
+                                    IsGdt = true
+                                });
+                            }
+                        }
+                        dIdx++;
+                    }
+                    if (fn.Candidates.Count == 0)
+                    {
+                        double fx = fn.TipX + fn.MinDist, fy = fn.TipY + fn.MinDist;
+                        fn.Candidates.Add(new LeaderCandidate {
+                            AnchorX = fn.TipX, AnchorY = fn.TipY, ElbowX = fx, ElbowY = fy + 0.5 * h,
+                            ShelfOrFrameX = fx, ShelfOrFrameY = fy, ShelfWidth = totalW,
+                            Box = new Rect2D(fx, fy, fx + totalW, fy + h, "GlobalGDTFallback"),
+                            DistPenalty = fn.MinDist * 2.0, PrefPenalty = 0.0, IsGdt = true
+                        });
+                    }
+                }
+                fn.ChosenIdx = 0;
+            }
+
+            // Step 2: Coordinate-Descent global energy minimization across ALL floating notes
+            int n = FloatingNotes.Count;
+            for (int pass = 0; pass < 8; pass++)
+            {
+                bool improved = false;
+                for (int i = 0; i < n; i++)
+                {
+                    var item = FloatingNotes[i];
+                    if (item.Candidates.Count <= 1) continue;
+                    int bestIdx = item.ChosenIdx;
+                    double bestCost = EvaluateItemCost(i, bestIdx);
+                    for (int c = 0; c < item.Candidates.Count; c++)
+                    {
+                        if (c == bestIdx) continue;
+                        double cost = EvaluateItemCost(i, c);
+                        if (cost < bestCost - 1e-6)
+                        {
+                            bestCost = cost;
+                            bestIdx = c;
+                            improved = true;
+                        }
+                    }
+                    item.ChosenIdx = bestIdx;
+                }
+                if (!improved) break;
+            }
+
+            // Step 3: If any overlap or leader-crossing remains, run deterministic Simulated Annealing escape (200 steps)
+            int resOvr, resCross;
+            double curTotal = EvaluateTotalEnergy(out resOvr, out resCross);
+            if (resOvr > 0 || resCross > 0)
+            {
+                var rng = new Random(42);
+                int[] bestState = new int[n];
+                for (int i = 0; i < n; i++) bestState[i] = FloatingNotes[i].ChosenIdx;
+                double bestTotal = curTotal;
+                double temp = 1500.0;
+
+                for (int step = 0; step < 240; step++)
+                {
+                    int idx = rng.Next(n);
+                    var item = FloatingNotes[idx];
+                    if (item.Candidates.Count <= 1) continue;
+                    int oldC = item.ChosenIdx;
+                    int newC = rng.Next(item.Candidates.Count);
+                    if (newC == oldC) continue;
+
+                    double delta = EvaluateItemCost(idx, newC) - EvaluateItemCost(idx, oldC);
+                    if (delta < 0 || rng.NextDouble() < Math.Exp(-delta / Math.Max(1.0, temp)))
+                    {
+                        item.ChosenIdx = newC;
+                        curTotal += delta;
+                        if (curTotal < bestTotal - 1e-6)
+                        {
+                            bestTotal = curTotal;
+                            for (int k = 0; k < n; k++) bestState[k] = FloatingNotes[k].ChosenIdx;
+                        }
+                    }
+                    temp *= 0.985;
+                }
+                for (int k = 0; k < n; k++) FloatingNotes[k].ChosenIdx = bestState[k];
+            }
+
+            EvaluateTotalEnergy(out resOvr, out resCross);
+            rep.ResidualOverlaps = resOvr;
+            rep.ResidualLeaderCrossings = resCross;
+
+            for (int i = 0; i < n; i++)
+            {
+                var chosen = FloatingNotes[i].Candidates[FloatingNotes[i].ChosenIdx];
+                layout.RecordSmartPlacement(chosen.Box, FloatingNotes[i].ChosenIdx > 0);
+            }
+        }
+
+        private double EvaluateItemCost(int idx, int candIdx)
+        {
+            LeaderCandidate a = FloatingNotes[idx].Candidates[candIdx];
+            double cost = a.DistPenalty + a.PrefPenalty;
+            for (int j = 0; j < FloatingNotes.Count; j++)
+            {
+                if (j == idx) continue;
+                LeaderCandidate b = FloatingNotes[j].Candidates[FloatingNotes[j].ChosenIdx];
+                cost += PairwisePenalty(a, b);
+            }
+            return cost;
+        }
+
+        private double EvaluateTotalEnergy(out int overlaps, out int crossings)
+        {
+            overlaps = 0; crossings = 0;
+            double total = 0.0;
+            for (int i = 0; i < FloatingNotes.Count; i++)
+            {
+                LeaderCandidate a = FloatingNotes[i].Candidates[FloatingNotes[i].ChosenIdx];
+                total += a.DistPenalty + a.PrefPenalty;
+                for (int j = i + 1; j < FloatingNotes.Count; j++)
+                {
+                    LeaderCandidate b = FloatingNotes[j].Candidates[FloatingNotes[j].ChosenIdx];
+                    if (a.Box.Inflate(1.0).Intersects(b.Box)) { overlaps++; total += 10000.0; }
+                    if (AcadLayoutEngine.SegmentsCross(a.AnchorX, a.AnchorY, a.ElbowX, a.ElbowY, b.AnchorX, b.AnchorY, b.ElbowX, b.ElbowY))
+                    { crossings++; total += 5000.0; }
+                    if (b.Box.Inflate(0.5).IntersectsSegment(a.AnchorX, a.AnchorY, a.ElbowX, a.ElbowY)) total += 2000.0;
+                    if (a.Box.Inflate(0.5).IntersectsSegment(b.AnchorX, b.AnchorY, b.ElbowX, b.ElbowY)) total += 2000.0;
+                }
+            }
+            return total;
+        }
+
+        private static double PairwisePenalty(LeaderCandidate a, LeaderCandidate b)
+        {
+            double p = 0.0;
+            if (a.Box.Inflate(1.0).Intersects(b.Box)) p += 10000.0;
+            if (AcadLayoutEngine.SegmentsCross(a.AnchorX, a.AnchorY, a.ElbowX, a.ElbowY, b.AnchorX, b.AnchorY, b.ElbowX, b.ElbowY))
+                p += 5000.0;
+            if (b.Box.Inflate(0.5).IntersectsSegment(a.AnchorX, a.AnchorY, a.ElbowX, a.ElbowY)) p += 2000.0;
+            if (a.Box.Inflate(0.5).IntersectsSegment(b.AnchorX, b.AnchorY, b.ElbowX, b.ElbowY)) p += 2000.0;
+            return p;
+        }
+    }
+    #endregion
     #endregion
 
     /// <summary>
@@ -336,6 +990,7 @@ namespace CadAi.AutoCadEngine
             }
         }
         public static readonly AcadLayoutEngine Layout = new AcadLayoutEngine();
+        public static readonly AcadGlobalLayoutSolver GlobalSolver = new AcadGlobalLayoutSolver();
 
         // Standard GB Layer Names
         public const string LayerVisible = "01_粗实线";
@@ -594,6 +1249,7 @@ namespace CadAi.AutoCadEngine
         public static dynamic NewDrawing(dynamic app, AcadSpecOptions spec = null)
         {
             Layout.Reset();
+            GlobalSolver.Clear();
             dynamic doc = null;
             try
             {
@@ -1465,6 +2121,205 @@ namespace CadAi.AutoCadEngine
 
             AddGeometricToleranceFrame(doc, attachX, attachY, fx, fy, gdtSymbol, tolValue, datum);
             Layout.RecordSmartPlacement(chosenBox, shifted);
+        }
+        #endregion
+
+        #region v4.0 Two-Stage Deferred Global Layout API & SolidWorks 3D->2D DWG Bridge
+        /// <summary>
+        /// Starts a deferred global layout session: queue all dimensions, assembly balloons, leaders, and GD&T frames first,
+        /// then call CommitSmartLayout(doc) so the v4.0 Global Solver jointly optimizes inner-small/outer-large tiers,
+        /// collinear chain merging, 4-side load balancing, rail-aligned balloons, and zero-crossing leaders!
+        /// </summary>
+        public static void BeginSmartLayout()
+        {
+            GlobalSolver.Clear();
+        }
+
+        public static void QueueSmartLinearDim(
+            double x1, double y1, double x2, double y2,
+            string preferDir = "auto", double baseOffset = 12.0, double tierStep = 9.5, string textOverride = null)
+        {
+            GlobalSolver.LinearDims.Add(new QueuedLinearDim {
+                X1 = x1, Y1 = y1, X2 = x2, Y2 = y2,
+                PreferDir = preferDir, BaseOffset = baseOffset, TierStep = tierStep, TextOverride = textOverride
+            });
+        }
+
+        public static void QueueSmartBalloon(double partX, double partY, int itemIndex, string preferRail = "top")
+        {
+            GlobalSolver.Balloons.Add(new QueuedBalloon {
+                PartX = partX, PartY = partY, ItemIndex = itemIndex, PreferRail = preferRail
+            });
+        }
+
+        public static void QueueSmartLeaderNote(
+            double tipX, double tipY, string preferQuad, string noteText,
+            double minDist = 18.0, double shelfWidth = 0.0)
+        {
+            GlobalSolver.FloatingNotes.Add(new QueuedFloatingNote {
+                IsGdt = false, TipX = tipX, TipY = tipY,
+                PreferDirOrQuad = preferQuad, TextOrSymbol = noteText,
+                MinDist = minDist, ShelfWidth = shelfWidth
+            });
+        }
+
+        public static void QueueSmartGeometricTolerance(
+            double attachX, double attachY, string preferDir,
+            string gdtSymbol, string tolValue, string datum = null, double minOffset = 14.0)
+        {
+            GlobalSolver.FloatingNotes.Add(new QueuedFloatingNote {
+                IsGdt = true, TipX = attachX, TipY = attachY,
+                PreferDirOrQuad = preferDir, TextOrSymbol = gdtSymbol,
+                GdtTolValue = tolValue, GdtDatum = datum, MinDist = minOffset
+            });
+        }
+
+        /// <summary>
+        /// Runs the v4.0 Global Solver on all queued annotations and renders them into AutoCAD ModelSpace.
+        /// </summary>
+        public static GlobalLayoutReport CommitSmartLayout(dynamic doc)
+        {
+            GlobalLayoutReport rep = GlobalSolver.Solve(Layout);
+
+            // 1. Draw globally sorted & chain-merged linear dimensions
+            foreach (var d in GlobalSolver.LinearDims)
+            {
+                AddLinearDimCore(doc, d.X1, d.Y1, d.X2, d.Y2, d.SolvedX, d.SolvedY, d.SolvedRotDeg, d.TextOverride, false);
+            }
+
+            // 2. Draw rail-aligned zero-crossing assembly balloons
+            foreach (var b in GlobalSolver.Balloons)
+            {
+                dynamic dot = AddCircle(doc, b.PartX, b.PartY, 0.9, LayerDim);
+                try { AddSectionHatch(doc, dot, null, "SOLID", 1.0, 0.0); } catch { }
+                AddLine(doc, b.PartX, b.PartY, b.ShelfStartX, b.ShelfY, LayerThin);
+                AddLine(doc, b.ShelfStartX, b.ShelfY, b.ShelfStartX + 8.0, b.ShelfY, LayerThin);
+                AddCenteredText(doc, b.ItemIndex.ToString(), b.ShelfStartX + 4.0, b.ShelfY + 3.2, 4.0, LayerFrame);
+            }
+
+            // 3. Draw globally untangled leader notes & GD&T frames
+            foreach (var fn in GlobalSolver.FloatingNotes)
+            {
+                var chosen = fn.Candidates[fn.ChosenIdx];
+                if (!fn.IsGdt)
+                {
+                    AddLeaderNote(doc, fn.TipX, fn.TipY, chosen.ShelfOrFrameX, chosen.ShelfOrFrameY, fn.TextOrSymbol, chosen.ShelfWidth);
+                }
+                else
+                {
+                    AddGeometricToleranceFrame(doc, fn.TipX, fn.TipY, chosen.ShelfOrFrameX, chosen.ShelfOrFrameY, fn.TextOrSymbol, fn.GdtTolValue, fn.GdtDatum);
+                }
+            }
+
+            GlobalSolver.Clear();
+            LiveRefresh(doc, true, true);
+            return rep;
+        }
+
+        /// <summary>
+        /// Receiving end of the SolidWorks 3D -> 2D Bridge:
+        /// Opens a 1:1 .DWG projected by SolidWorks (sw_project_to_dwg), normalizes all projected geometry onto GB 8 layers,
+        /// centers the views inside a standard GB drawing frame & title block, and registers all view obstacles into AcadCore.Layout!
+        /// </summary>
+        public static Dictionary<string, object> ImportSwProjectedDwg(
+            dynamic app,
+            string projectedDwgPath,
+            string sheetSize = "A3",
+            string partName = "零件图",
+            string drawingCode = "SW-01",
+            string material = "45钢",
+            string scale = "1:1",
+            string schoolOrUnit = "机械设计",
+            string author = "设计",
+            string generalRoughness = "6.3")
+        {
+            Layout.Reset();
+            GlobalSolver.Clear();
+            dynamic doc = OpenDrawing(app, projectedDwgPath);
+            InitDrawingEnvironment(doc, AcadSpecOptions.FromProfile("strict_gb"));
+
+            // Pass 1: Normalize projected SolidWorks entities onto GB layers and measure total view extents
+            double gMinX = double.PositiveInfinity, gMinY = double.PositiveInfinity;
+            double gMaxX = double.NegativeInfinity, gMaxY = double.NegativeInfinity;
+            dynamic ms = doc.ModelSpace;
+            int count = (int)ms.Count;
+            var importedEnts = new List<dynamic>();
+
+            for (int i = 0; i < count; i++)
+            {
+                try
+                {
+                    dynamic ent = ms.Item(i);
+                    string objName = Convert.ToString(ent.ObjectName);
+                    string lt = "";
+                    try { lt = Convert.ToString(ent.Linetype).ToUpperInvariant(); } catch { }
+                    string lyr = "";
+                    try { lyr = Convert.ToString(ent.Layer).ToUpperInvariant(); } catch { }
+
+                    if (objName.IndexOf("Hatch", StringComparison.OrdinalIgnoreCase) >= 0)
+                        AssignLayer(ent, doc, LayerHatch);
+                    else if (objName.IndexOf("Dim", StringComparison.OrdinalIgnoreCase) >= 0)
+                        AssignLayer(ent, doc, LayerDim);
+                    else if (lt.Contains("HIDDEN") || lt.Contains("DASH") || lyr.Contains("HIDDEN"))
+                        AssignLayer(ent, doc, LayerHidden);
+                    else if (lt.Contains("CENTER") || lyr.Contains("CENTER") || lyr.Contains("AXIS"))
+                        AssignLayer(ent, doc, LayerCenter);
+                    else
+                        AssignLayer(ent, doc, LayerVisible);
+
+                    object oMin, oMax;
+                    ent.GetBoundingBox(out oMin, out oMax);
+                    double[] mn = oMin as double[];
+                    double[] mx = oMax as double[];
+                    if (mn != null && mx != null)
+                    {
+                        if (mn[0] < gMinX) gMinX = mn[0];
+                        if (mn[1] < gMinY) gMinY = mn[1];
+                        if (mx[0] > gMaxX) gMaxX = mx[0];
+                        if (mx[1] > gMaxY) gMaxY = mx[1];
+                    }
+                    importedEnts.Add(ent);
+                }
+                catch { }
+            }
+
+            // Pass 2: Draw GB sheet frame & title block and center all projected views cleanly inside the usable zone
+            double[] bounds = DrawGbSheetAndTitleBlock(doc, sheetSize, partName, drawingCode, material, scale, schoolOrUnit, author, generalRoughness);
+            double ix1 = bounds[0], iy1 = bounds[1], ix2 = bounds[2], iy2 = bounds[3], tbTopY = bounds[5];
+
+            double dx = 0.0, dy = 0.0;
+            if (!double.IsInfinity(gMinX) && importedEnts.Count > 0)
+            {
+                double curCx = 0.5 * (gMinX + gMaxX);
+                double curCy = 0.5 * (gMinY + gMaxY);
+                double targetCx = 0.5 * (ix1 + ix2);
+                double targetCy = 0.5 * (tbTopY + 12.0 + iy2 - 12.0);
+                dx = targetCx - curCx;
+                dy = targetCy - curCy;
+
+                double[] p0 = Pt(0, 0);
+                double[] p1 = Pt(dx, dy);
+                foreach (dynamic ent in importedEnts)
+                {
+                    try { ent.Move(p0, p1); } catch { }
+                }
+                gMinX += dx; gMaxX += dx;
+                gMinY += dy; gMaxY += dy;
+            }
+
+            // Pass 3: Scan translated projected views into v4.0 Layout obstacle pool so subsequent GB annotations never overlap!
+            int obstacles = ScanExistingObstacles(doc);
+            LiveRefresh(doc, true, true);
+
+            return new Dictionary<string, object> {
+                { "ok", true },
+                { "sourceDwg", projectedDwgPath },
+                { "sheetSize", sheetSize },
+                { "normalizedEntities", importedEnts.Count },
+                { "registeredObstacles", obstacles },
+                { "shiftMm", new double[] { Math.Round(dx, 2), Math.Round(dy, 2) } },
+                { "viewsBoundsMm", double.IsInfinity(gMinX) ? null : new double[] { Math.Round(gMinX, 2), Math.Round(gMinY, 2), Math.Round(gMaxX, 2), Math.Round(gMaxY, 2) } }
+            };
         }
         #endregion
         #endregion

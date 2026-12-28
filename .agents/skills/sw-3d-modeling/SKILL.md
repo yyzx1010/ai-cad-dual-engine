@@ -28,6 +28,7 @@ description: >-
 * **`sw_inspect`**：质检当前活动三维模型并在 `%USERPROFILE%\Desktop\SW` 生成带标题四视图 PNG（参数：`previewDir` 可省略默认 `Desktop\SW`，`baseName` 为输出图片前缀）。
 * **`sw_set_dimension`**：无损修改存量模型驱动尺寸（参数：`paramName` 如 `"D1@草图1"`，`value`，`isAngular`）。
 * **`sw_export`**：导出 `.STEP` / `.STL` / `.IGES`（参数：`targetPath`）。
+* **`sw_project_to_dwg`**（v4.0 新增）：将 `.SLDPRT` / `.SLDASM` 按国标第一视角自动投影为 `.SLDDRW` 三视图/轴测图，并导出 1:1 真实比例 `.DWG` 到默认 CAD 目录，供 `acad_import_sw_dwg` 接力精修。
 
 ---
 
@@ -129,8 +130,14 @@ public class SwScript
   * `SwCore.SelectComponentDatumPlane(asmDoc, comp, planeIndex, append, mark: 1)`
   * `SwCore.SelectComponentCylindricalFace(asmDoc, comp, radiusMm, tolMm: 0.5, append, mark: 1)`
   * `SwCore.SelectComponentPlanarFace(asmDoc, comp, nx, ny, nz, targetLocalOffsetMm, tolMm: 1.5, append, mark: 1)`
-  * `SwCore.AddMateOnSelected(asmDoc, swMateType_e.swMateCONCENTRIC / swMateCOINCIDENT, align, distanceMm)`
+  * `SwCore.AddMateOnSelected(asmDoc, swMateType_e.swMateCONCENTRIC / swMateCOORDINATE / swMateCOINCIDENT, align, distanceMm)`
   * `SwCore.CountAssemblyInterferences(asmDoc)`（装配体干涉检查，必须为 `0`）
+* **v4.0 复杂装配防错、钣金折弯展开与 3D→2D 联动**：
+  * **持久化实体标签（彻底解决多台阶面撞面）**：零件建模时调用 `SwCore.TagEntity(doc, face, "MATING_BASE")`，装配体中用 `SwCore.SelectComponentTaggedEntity(asmDoc, comp, "MATING_BASE")` 100% 精准取面。
+  * **多维条件选面**：`SwCore.FindPlanarFaceNear(doc, nx, ny, nz, x, y, z, ownerFeatureNameContains)` 与 `SwCore.SelectComponentFaceNear(...)`（适合外部导入存量模型）。
+  * **坐标系一步 6 自由度配合**：零件建命名坐标系 `SwCore.CreateNamedCoordinateSystem(doc, x, y, z, "CS_MOUNT")`，装配体一行锁定 `SwCore.AddCoordinateSystemMate(asmDoc, compA, "CS_A", compB, "CS_B")`。
+  * **基础钣金与一键展开 DXF**：`SwCore.CreateSheetMetalBaseFlange`、`SwCore.AddSheetMetalEdgeFlange`、`SwCore.ExportSheetMetalFlatPatternDxf(doc, "flat.dxf", includeBendLines: true)`。
+  * **3D → 2D 工程图投影联动**：`SwCore.Project3DToDrawingAndDwg(sw, modelPath, outDwgPath, outSlddrwPath, sheetSize: "A3", firstAngle: true)` 与 `SwCore.CreateSectionViewOnDrawing(...)`（真实 3D 联动剖视图）。
 
 ## 5. 闭环质检与特征树命名硬性标准
 * **纯净中文特征树**：特征树名称仅写部件/结构名称（如 `安装底板`、`外侧圆角`、`主体抽壳`、`安装沉头孔`、`底面螺纹孔`），**禁止在特征名称中附带参数数值**（如 `R8`、`4mm`、`M6`）。

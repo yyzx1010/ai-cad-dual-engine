@@ -13,7 +13,7 @@ $repoRoot = $PSScriptRoot
 $buildScript = Join-Path $repoRoot "engines\build_all.ps1"
 $binDir = Join-Path $repoRoot "engines\bin"
 
-Write-Host "=== AI CAD Dual Engine v3.1 Setup ===" -ForegroundColor Cyan
+Write-Host "=== AI CAD Dual Engine v4.0 Setup ===" -ForegroundColor Cyan
 
 # 1. Compile local engines (auto-detects installed SolidWorks & AutoCAD)
 $buildArgs = @{}

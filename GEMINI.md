@@ -2,11 +2,11 @@
 
 本工作区配备两套**完全独立、实时操控本地桌面前台窗口**的 C# 建模与制图引擎（同时支持 CLI 直接调用与 MCP JSON-RPC 协议）：
 
-1. **SolidWorks 三维独立引擎 (`sw-3d-engine` MCP 工具：`sw_status` / `sw_open` / `sw_inspect` / `sw_set_dimension` / `sw_export` / `sw_exec_csharp`)**
+1. **SolidWorks 三维独立引擎 (`sw-3d-engine` MCP 工具：`sw_status` / `sw_open` / `sw_inspect` / `sw_set_dimension` / `sw_export` / `sw_project_to_dwg` / `sw_exec_csharp`)**
    * **调用铁律**：**必须优先直接调用 MCP 工具（`sw_*`）**，避免在隔离沙箱终端中启动 `SwEngine.exe`（沙箱虚拟桌面会导致前台看不见窗口）。
    * 任务范畴：三维零件（`.SLDPRT`）、多零件装配体与配合（`.SLDASM`）、存量三维模型特征读取与无损尺寸修改、导出 `.STEP`/`.STL`。
    * 执行前**必须先阅读技能文档**：`.agents/skills/sw-3d-modeling/SKILL.md`。
-2. **AutoCAD 二维独立引擎 (`autocad-2d-engine` MCP 工具：`acad_status` / `acad_new` / `acad_open` / `acad_inspect` / `acad_save` / `acad_exec_csharp`)**
+2. **AutoCAD 二维独立引擎 (`autocad-2d-engine` MCP 工具：`acad_status` / `acad_new` / `acad_open` / `acad_inspect` / `acad_save` / `acad_import_sw_dwg` / `acad_exec_csharp`)**
    * **调用铁律**：**必须优先直接调用 MCP 工具（`acad_*`）**，避免在隔离沙箱终端中启动 `AcadEngine.exe`。
    * 任务范畴：实时控制本机 AutoCAD 前台窗口绘制二维平面图、机械零件图、剖视图、二维装配图与 BOM 明细表、存量 `.DWG` 读取与修改。
    * 执行前**必须先阅读技能文档**：`.agents/skills/acad-2d-drafting/SKILL.md`。

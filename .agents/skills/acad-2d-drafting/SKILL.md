@@ -28,6 +28,7 @@ description: >-
 * **`acad_exec_csharp`**：在前台 AutoCAD 窗口中动态编译并实时绘制二维图纸（参数：`csharpCode`）。
 * **`acad_inspect`**：扫描当前图纸图元并导出正立高清审图 PNG 到 `%USERPROFILE%\Desktop\CAD`（参数：`previewPngPath`）。
 * **`acad_save`**：保存当前图纸到 `%USERPROFILE%\Desktop\CAD`（参数：`savePath`）。
+* **`acad_import_sw_dwg`**（v4.0 新增）：一键打开由 `sw_project_to_dwg` 导出的 1:1 投影 `.DWG`，自动归整为国标 8 图层线宽、套入 A3/A2 国标图框标题栏居中排版，并扫描全部视图进入防重叠障碍池。
 
 ---
 
@@ -94,7 +95,16 @@ public class AcadScript
 }
 ```
 
-### v3.1 智能防重叠排版引擎（全注解 AABB 障碍池 + 斜引线防穿文字检测）
+### v4.0 两阶段延迟全局排版求解器（复杂密集图纸首选）
+在尺寸密集、多引线或带装配序号气泡的图纸上，优先使用 **v4.0 两阶段全局求解 API**（先收集全部标注意图，再一次性全局求解后落笔）：
+1. `AcadCore.BeginSmartLayout();` —— 清空队列，开始收集。
+2. 排队提交所有标注（调用顺序任意，不再受先标总长后标分段影响）：
+   * `AcadCore.QueueSmartLinearDim(x1, y1, x2, y2, "top"|"bottom"|"left"|"right"|"auto"|"auto_h"|"auto_v", baseOffset: 12.0, tierStep: 9.5, textOverride)` —— 自动执行 **GB 内小外大排层**、**同轴分段链式合并对齐**、**四向负载均衡**，并将整条尺寸线跨度注册入障碍池。
+   * `AcadCore.QueueSmartBalloon(partX, partY, itemIndex, "top"|"bottom"|"left"|"right")` —— 自动按锚点排序并单调对齐到公共参考排线，从数学上保证序号引线零打叉且位于外层尺寸线之外。
+   * `AcadCore.QueueSmartLeaderNote(tipX, tipY, "TR"|"TL"|"BR"|"BL", noteText)` 与 `AcadCore.QueueSmartGeometricTolerance(ax, ay, preferDir, symbol, tol, datum)` —— 使用坐标下降 + 模拟退火全局能量优化，同时消除框体碰撞、斜引线互相打叉与引线穿文字框。
+3. `GlobalLayoutReport rep = AcadCore.CommitSmartLayout(doc);` —— 毫秒级全局求解并绘制到模型空间，返回残余重叠/交叉与链式合并统计。
+
+### v3.1 即时智能防重叠 API（简单图纸可继续直接调用）
 在绘制密集零件图、二维装配图或修改存量图纸追加标注时，**优先使用 v3.1 智能标注 API**（底层自动将粗糙度、基准符号、直径/半径标注、装配序号气泡、标题栏、BOM表、技术要求及已标注文字全部注册入障碍池，并在斜引线路径上做线段-包围盒求交避让）：
 1. **注册视图障碍物边界**：画完主/左/俯视图轮廓后，调用 `AcadCore.RegisterViewBounds(minX, minY, maxX, maxY, "主视图");`（或修改存量 `.dwg` 时直接调用 `AcadCore.ScanExistingObstacles(doc);`）。
 2. **智能分层线性标注**：`AcadCore.AddSmartLinearDim(doc, x1, y1, x2, y2, "top"|"bottom"|"left"|"right", baseOffset: 12.0, tierStep: 9.5, textOverride: null)` —— 同一侧连续标注 4~6 个尺寸时自动按 `9.5mm` 国标层间距逐层外弹，永不打架！
